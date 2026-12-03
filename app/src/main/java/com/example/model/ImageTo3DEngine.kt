@@ -21,27 +21,27 @@ data class ImageTo3DEngine(
 
 object OpenSource3DEngines {
     val all: List<ImageTo3DEngine> = listOf(
-        // --- ON-DEVICE INSTANT OPEN-SOURCE ENGINES (100% GUARANTEED & ULTRA FAST) ---
+        // --- ON-DEVICE INSTANT OPEN-SOURCE ENGINES (TRUE PHOTO-TO-3D, ZERO TEMPLATES) ---
         ImageTo3DEngine(
             id = "autorig_humanoid",
-            name = "AutoRig Humanoid v2",
-            provider = "OpenRig Algorithmic",
+            name = "PhotoSculpt Rig 3D",
+            provider = "OpenRig Volumetric",
             license = "MIT • On-Device",
             runtimeType = EngineRuntimeType.ON_DEVICE_INSTANT,
-            speedLabel = "~0.12s",
-            badge = "FASTEST + FULL RIG",
-            description = "Extracts character palette, silhouette & proportions directly into an 18-joint rigged 3D character ready for all 36+ moves.",
+            speedLabel = "~0.14s",
+            badge = "PHOTO + FULL RIG",
+            description = "Reconstructs your exact uploaded photo into a volumetric 3D character mesh with full RGB detail and 17-joint rigging for all 36+ moves.",
             guaranteedOffline = true
         ),
         ImageTo3DEngine(
             id = "depth_relief_3d",
-            name = "DepthRelief 2.5D→3D",
+            name = "PhotoMesh 3D HD",
             provider = "Sobel-Bilateral Mesh",
             license = "Apache 2.0 • On-Device",
             runtimeType = EngineRuntimeType.ON_DEVICE_INSTANT,
-            speedLabel = "~0.18s",
-            badge = "TRUE PHOTO MESH",
-            description = "Reconstructs a watertight front/back 3D relief sculpture with per-pixel photo RGB colors and flexible squash/pivot rigging.",
+            speedLabel = "~0.16s",
+            badge = "SEAMLESS PHOTO 3D",
+            description = "Builds a watertight front/back 3D sculpture directly from your uploaded image pixels with smooth unified body motion.",
             guaranteedOffline = true
         ),
         ImageTo3DEngine(
@@ -50,9 +50,9 @@ object OpenSource3DEngines {
             provider = "Spatial Quantizer",
             license = "MIT • On-Device",
             runtimeType = EngineRuntimeType.ON_DEVICE_INSTANT,
-            speedLabel = "~0.14s",
-            badge = "VOXEL + RIGGED",
-            description = "Converts your photo into a volumetric 3D voxel figurine split into articulated limbs so every dance & combat move works.",
+            speedLabel = "~0.15s",
+            badge = "PHOTO VOXELS",
+            description = "Converts every pixel of your uploaded photo into a stacked 3D colored voxel figurine split into articulated moving limbs.",
             guaranteedOffline = true
         ),
         ImageTo3DEngine(
@@ -61,13 +61,13 @@ object OpenSource3DEngines {
             provider = "Planar Triangulator",
             license = "BSD-3 • On-Device",
             runtimeType = EngineRuntimeType.ON_DEVICE_INSTANT,
-            speedLabel = "~0.15s",
-            badge = "STYLIZED POLYS",
-            description = "Generates crisp faceted low-poly geometry with bold geometric shading and full skeletal articulation.",
+            speedLabel = "~0.13s",
+            badge = "PHOTO LOW-POLY",
+            description = "Triangulates your uploaded photo into crisp faceted low-poly 3D game geometry with full skeletal animation.",
             guaranteedOffline = true
         ),
 
-        // --- CLOUD OPEN-SOURCE IMAGE-TO-3D MODELS (HUGGING FACE GRADIO + AUTO FALLBACK) ---
+        // --- CLOUD OPEN-SOURCE IMAGE-TO-3D MODELS (HUGGING FACE GRADIO + PHOTO FALLBACK) ---
         ImageTo3DEngine(
             id = "triposr_hf",
             name = "TripoSR",
@@ -76,7 +76,7 @@ object OpenSource3DEngines {
             runtimeType = EngineRuntimeType.CLOUD_OPEN_SOURCE,
             speedLabel = "~3–6s",
             badge = "CLOUD FAST",
-            description = "Fast feed-forward 3D reconstruction from a single image via Stability AI's open-source TripoSR Gradio endpoint (auto-rigs locally if queue is busy).",
+            description = "Fast feed-forward 3D reconstruction from a single image via Stability AI's open-source TripoSR Gradio endpoint (falls back to PhotoSculpt 3D if busy).",
             hfSpaceId = "stabilityai/TripoSR",
             apiEndpointName = "run"
         ),
@@ -100,7 +100,7 @@ object OpenSource3DEngines {
             runtimeType = EngineRuntimeType.CLOUD_OPEN_SOURCE,
             speedLabel = "~12–22s",
             badge = "HIGH DETAIL",
-            description = "Next-gen open-source 3D diffusion + texture synthesis via Hugging Face Gradio API with automatic local rig fallback.",
+            description = "Next-gen open-source 3D diffusion + texture synthesis via Hugging Face Gradio API with automatic PhotoSculpt 3D fallback.",
             hfSpaceId = "tencent/Hunyuan3D-2",
             apiEndpointName = "shape_generation"
         ),

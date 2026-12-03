@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.core.graphics.scale
 import com.example.model.CharacterPalette
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -21,7 +20,7 @@ data class AnalyzedImage(
 
 object ImageAnalyzer {
 
-    fun analyze(bitmap: Bitmap, targetWidth: Int = 96, targetHeight: Int = 128): AnalyzedImage {
+    fun analyze(bitmap: Bitmap, targetWidth: Int = 112, targetHeight: Int = 144): AnalyzedImage {
         val scaled = bitmap.scale(targetWidth, targetHeight)
         val w = scaled.width
         val h = scaled.height
@@ -29,67 +28,128 @@ object ImageAnalyzer {
         scaled.getPixels(pixels, 0, w, 0, 0, w, h)
         if (scaled !== bitmap) scaled.recycle()
 
-        // 1. Estimate background color from outer 4-pixel perimeter
+        // 1. Detect if bitmap already carries meaningful alpha transparency
+        var transparentBorderCount = 0
+        var borderCount = 0
         var bgR = 0L
         var bgG = 0L
         var bgB = 0L
-        var bgCount = 0
+
         for (y in 0 until h) {
             for (x in 0 until w) {
-                if (x < 4 || x >= w - 4 || y < 4 || y >= h - 4) {
+                if (x < 3 || x >= w - 3 || y < 3 || y >= h - 3) {
                     val c = pixels[y * w + x]
-                    bgR += Color.red(c)
-                    bgG += Color.green(c)
-                    bgB += Color.blue(c)
-                    bgCount++
+                    borderCount++
+                    if (Color.alpha(c) < 128) {
+                        transparentBorderCount++
+                    } else {
+                        bgR += Color.red(c)
+                        bgG += Color.green(c)
+                        bgB += Color.blue(c)
+                    }
                 }
             }
         }
-        val meanBgR = (bgR / max(1, bgCount)).toInt()
-        val meanBgG = (bgG / max(1, bgCount)).toInt()
-        val meanBgB = (bgB / max(1, bgCount)).toInt()
 
-        // Compute variance on border to pick smart segmentation threshold
-        var borderDistSum = 0.0
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                if (x < 4 || x >= w - 4 || y < 4 || y >= h - 4) {
-                    val c = pixels[y * w + x]
-                    borderDistSum += colorDist(c, meanBgR, meanBgG, meanBgB)
-                }
-            }
-        }
-        val borderAvgDist = borderDistSum / max(1, bgCount)
-        val threshold = max(26.0, min(68.0, borderAvgDist * 1.9 + 22.0))
-
-        // 2. Build foreground mask + center bias fallback if photo fills frame
+        val hasAlphaCutout = transparentBorderCount > (borderCount * 0.25f)
         val rawMask = BooleanArray(w * h)
-        var fgPixels = 0
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val idx = y * w + x
-                val c = pixels[idx]
-                val alpha = Color.alpha(c)
-                val dist = colorDist(c, meanBgR, meanBgG, meanBgB)
-                val isFg = alpha > 40 && dist > threshold
-                rawMask[idx] = isFg
-                if (isFg) fgPixels++
-            }
-        }
 
-        // If background fills >93% or <10%, fallback to central ellipse foreground
-        val ratio = fgPixels.toFloat() / (w * h)
-        if (ratio < 0.06f || ratio > 0.95f) {
+        if (hasAlphaCutout) {
+            for (i in pixels.indices) {
+                rawMask[i] = Color.alpha(pixels[i]) >= 80
+            }
+        } else {
+            val opaqueBorder = max(1, borderCount - transparentBorderCount)
+            val meanBgR = (bgR / opaqueBorder).toInt()
+            val meanBgG = (bgG / opaqueBorder).toInt()
+            val meanBgB = (bgB / opaqueBorder).toInt()
+
+            // Measure border color variance for adaptive flood-fill threshold
+            var borderDistSum = 0.0
             for (y in 0 until h) {
                 for (x in 0 until w) {
-                    val nx = (x - w * 0.5f) / (w * 0.38f)
-                    val ny = (y - h * 0.5f) / (h * 0.44f)
-                    rawMask[y * w + x] = (nx * nx + ny * ny) <= 1.0f
+                    if (x < 3 || x >= w - 3 || y < 3 || y >= h - 3) {
+                        borderDistSum += colorDist(pixels[y * w + x], meanBgR, meanBgG, meanBgB)
+                    }
+                }
+            }
+            val borderAvgDist = borderDistSum / max(1, borderCount)
+            val bgThresh = max(28.0, min(78.0, borderAvgDist * 2.1 + 26.0))
+            val stepThresh = max(24.0, min(55.0, borderAvgDist * 1.4 + 24.0))
+
+            // Edge-connected BFS flood fill so interior bright spots (eyes, white armor/shirt) stay solid
+            val isBg = BooleanArray(w * h)
+            val queue = IntArray(w * h)
+            var qHead = 0
+            var qTail = 0
+
+            fun tryEnqueue(x: Int, y: Int) {
+                val idx = y * w + x
+                if (isBg[idx]) return
+                val c = pixels[idx]
+                if (Color.alpha(c) < 40 || colorDist(c, meanBgR, meanBgG, meanBgB) <= bgThresh * 1.25) {
+                    isBg[idx] = true
+                    queue[qTail++] = idx
+                }
+            }
+
+            for (x in 0 until w) {
+                tryEnqueue(x, 0)
+                tryEnqueue(x, h - 1)
+            }
+            for (y in 0 until h) {
+                tryEnqueue(0, y)
+                tryEnqueue(w - 1, y)
+            }
+
+            while (qHead < qTail) {
+                val curr = queue[qHead++]
+                val cx = curr % w
+                val cy = curr / w
+                val cc = pixels[curr]
+                val cr = Color.red(cc)
+                val cg = Color.green(cc)
+                val cb = Color.blue(cc)
+
+                val neighbors = intArrayOf(
+                    if (cx > 0) curr - 1 else -1,
+                    if (cx < w - 1) curr + 1 else -1,
+                    if (cy > 0) curr - w else -1,
+                    if (cy < h - 1) curr + w else -1
+                )
+                for (nIdx in neighbors) {
+                    if (nIdx < 0 || isBg[nIdx]) continue
+                    val nc = pixels[nIdx]
+                    val distToGlobal = colorDist(nc, meanBgR, meanBgG, meanBgB)
+                    val distToStep = colorDist(nc, cr, cg, cb)
+                    if (Color.alpha(nc) < 40 || (distToGlobal <= bgThresh && distToStep <= stepThresh)) {
+                        isBg[nIdx] = true
+                        queue[qTail++] = nIdx
+                    }
+                }
+            }
+
+            var fgPixels = 0
+            for (i in rawMask.indices) {
+                val fg = !isBg[i] && Color.alpha(pixels[i]) >= 40
+                rawMask[i] = fg
+                if (fg) fgPixels++
+            }
+
+            // If photo fills whole frame or was completely cut out, keep centered subject silhouette
+            val ratio = fgPixels.toFloat() / (w * h)
+            if (ratio < 0.05f || ratio > 0.94f) {
+                for (y in 0 until h) {
+                    for (x in 0 until w) {
+                        val nx = (x - w * 0.5f) / (w * 0.40f)
+                        val ny = (y - h * 0.5f) / (h * 0.45f)
+                        rawMask[y * w + x] = (nx * nx + ny * ny) <= 1.0f
+                    }
                 }
             }
         }
 
-        // 3. Morphological 1-pass median cleanup to remove speckles
+        // 2. Morphological 1-pass majority cleanup to remove speckles
         val mask = BooleanArray(w * h)
         for (y in 0 until h) {
             for (x in 0 until w) {
@@ -105,7 +165,7 @@ object ImageAnalyzer {
             }
         }
 
-        // 4. Compute bounding box & approximate Euclidean distance transform for 3D inflation
+        // 3. Compute bounding box & 2-pass chamfer Euclidean distance transform
         var minX = w
         var maxX = 0
         var minY = h
@@ -119,18 +179,17 @@ object ImageAnalyzer {
                     if (x > maxX) maxX = x
                     if (y < minY) minY = y
                     if (y > maxY) maxY = y
-                    distToEdge[idx] = 100f
+                    distToEdge[idx] = 120f
                 } else {
                     distToEdge[idx] = 0f
                 }
             }
         }
-        if (maxX <= minX) {
+        if (maxX <= minX || maxY <= minY) {
             minX = w / 4; maxX = (w * 3) / 4
             minY = h / 8; maxY = (h * 7) / 8
         }
 
-        // Two-pass chamfer distance transform
         for (y in 1 until h - 1) {
             for (x in 1 until w - 1) {
                 val idx = y * w + x
@@ -155,6 +214,23 @@ object ImageAnalyzer {
         }
 
         val maxDist = distToEdge.maxOrNull()?.coerceAtLeast(1f) ?: 1f
+        val rawDepth = FloatArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                if (!mask[idx]) {
+                    rawDepth[idx] = 0f
+                } else {
+                    val c = pixels[idx]
+                    val lum = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+                    val shapeInflate = sqrt((distToEdge[idx] / maxDist).coerceIn(0f, 1f))
+                    // Strong smooth dome inflation + subtle surface relief from brightness
+                    rawDepth[idx] = (shapeInflate * 0.84f + lum * 0.16f).coerceIn(0.14f, 1f)
+                }
+            }
+        }
+
+        // Smooth depth map with 1 box blur pass inside foreground for organic curved surfaces
         val depthMap = FloatArray(w * h)
         for (y in 0 until h) {
             for (x in 0 until w) {
@@ -162,15 +238,25 @@ object ImageAnalyzer {
                 if (!mask[idx]) {
                     depthMap[idx] = 0f
                 } else {
-                    val c = pixels[idx]
-                    val lum = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
-                    val shapeInflate = sqrt((distToEdge[idx] / maxDist).coerceIn(0f, 1f))
-                    depthMap[idx] = (shapeInflate * 0.78f + lum * 0.22f).coerceIn(0.08f, 1f)
+                    var sum = 0f
+                    var cnt = 0
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            val xx = (x + dx).coerceIn(0, w - 1)
+                            val yy = (y + dy).coerceIn(0, h - 1)
+                            val nIdx = yy * w + xx
+                            if (mask[nIdx]) {
+                                sum += rawDepth[nIdx]
+                                cnt++
+                            }
+                        }
+                    }
+                    depthMap[idx] = if (cnt > 0) sum / cnt else rawDepth[idx]
                 }
             }
         }
 
-        // 5. Extract segmented CharacterPalette across vertical body zones
+        // 4. Extract CharacterPalette metadata
         val boxH = max(1, maxY - minY)
         val boxW = max(1, maxX - minX)
 

@@ -80,4 +80,66 @@ class ExampleUnitTest {
         assertNotNull(parsedObj)
         assertEquals(mesh.vertexCount, parsedObj!!.vertexCount)
     }
+
+    @Test
+    fun different_photo_silhouettes_produce_distinct_3d_meshes_not_template() {
+        fun makeFakeAnalysis(wide: Boolean, colorHex: Int): com.example.engine.AnalyzedImage {
+            val w = 32
+            val h = 48
+            val pixels = IntArray(w * h) { colorHex }
+            val mask = BooleanArray(w * h)
+            val depth = FloatArray(w * h)
+            var minX = w; var maxX = 0; var minY = h; var maxY = 0
+            for (y in 4 until 44) {
+                val halfSpan = if (wide) 12 else 4
+                for (x in (16 - halfSpan)..(16 + halfSpan)) {
+                    val idx = y * w + x
+                    mask[idx] = true
+                    depth[idx] = 0.6f
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+            return com.example.engine.AnalyzedImage(
+                width = w,
+                height = h,
+                pixels = pixels,
+                foregroundMask = mask,
+                depthMap = depth,
+                palette = CharacterPalette(colorHex, colorHex, colorHex, colorHex, colorHex, colorHex, colorHex, colorHex, colorHex, colorHex),
+                fgBoundingBox = floatArrayOf(minX.toFloat() / w, minY.toFloat() / h, maxX.toFloat() / w, maxY.toFloat() / h)
+            )
+        }
+
+        val wideAnalysis = makeFakeAnalysis(wide = true, colorHex = 0xFFFF4400.toInt())
+        val slimAnalysis = makeFakeAnalysis(wide = false, colorHex = 0xFF00AAFF.toInt())
+
+        listOf("autorig_humanoid", "depth_relief_3d", "voxel_craft_3d", "facet_lowpoly_3d").forEach { engineId ->
+            val wideChar = com.example.engine.OnDevice3DGenerator.generate(
+                engineId = engineId,
+                engineName = engineId,
+                characterName = "Wide",
+                analysis = wideAnalysis,
+                style = BodyStyle.HEROIC,
+                depthScale = 1.0f
+            )
+            val slimChar = com.example.engine.OnDevice3DGenerator.generate(
+                engineId = engineId,
+                engineName = engineId,
+                characterName = "Slim",
+                analysis = slimAnalysis,
+                style = BodyStyle.HEROIC,
+                depthScale = 1.0f
+            )
+            assertTrue("Engine $engineId wide vertices > 0", wideChar.totalVertices > 0)
+            assertTrue("Engine $engineId slim vertices > 0", slimChar.totalVertices > 0)
+            assertTrue(
+                "Engine $engineId must generate different geometry for different silhouettes",
+                wideChar.totalVertices != slimChar.totalVertices
+            )
+            assertTrue(MeshParsers.exportCharacterToGlb(wideChar).size > 120)
+        }
+    }
 }

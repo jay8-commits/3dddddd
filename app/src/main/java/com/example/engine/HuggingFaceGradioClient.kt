@@ -27,16 +27,16 @@ sealed class Cloud3DResult {
 object HuggingFaceGradioClient {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
     /**
      * Attempts real Hugging Face Space Gradio v4/v5 inference for open-source Image-to-3D models
      * (TripoSR, InstantMesh, Hunyuan3D-2, TRELLIS, Wonder3D, Shap-E).
      * If the public HF space is sleeping, rate-limited, or offline, cleanly falls back to the
-     * fast local AutoRig Humanoid v2 engine so character creation is 100% guaranteed to work.
+     * fast local PhotoSculpt Rig 3D photo-to-3D reconstruction engine.
      */
     suspend fun generateFromCloudOrFallback(
         engine: ImageTo3DEngine,
@@ -75,28 +75,29 @@ object HuggingFaceGradioClient {
 
             // Step 1: Upload image to Gradio /gradio_api/upload or /upload
             val uploadedPath = uploadToGradio(baseUrl, pngBytes, hfToken)
-                ?: return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Public HF Space '${spaceId}' is sleeping or busy — auto-rigged locally for instant animation!")
+                ?: return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Public HF Space '${spaceId}' is sleeping or busy — reconstructed 3D from your photo locally!")
 
-            // Step 2: Call Gradio endpoint
+            // Step 2: Call Gradio endpoint with model-specific data array
             val endpoint = engine.apiEndpointName ?: "run"
             val fileObj = JSONObject().apply {
                 put("path", uploadedPath)
                 put("meta", JSONObject().put("_type", "gradio.FileData"))
             }
+            val dataArray = buildGradioDataArray(engine.id, fileObj)
             val payload = JSONObject().apply {
-                put("data", JSONArray().put(fileObj))
+                put("data", dataArray)
             }.toString()
 
             val eventId = callGradioEndpoint(baseUrl, endpoint, payload, hfToken)
-                ?: return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Space '${spaceId}' queue unavailable — auto-rigged locally in <0.2s!")
+                ?: return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Space '${spaceId}' queue unavailable — reconstructed 3D from your photo locally!")
 
             // Step 3: Read SSE result for .glb or .obj URL
             val meshUrl = pollGradioEventResult(baseUrl, endpoint, eventId, hfToken)
-                ?: return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Cloud queue timed out on '${spaceId}' — auto-rigged locally so you can animate right away!")
+                ?: return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Cloud queue timed out on '${spaceId}' — reconstructed 3D from your photo locally!")
 
             // Step 4: Download & parse mesh (.glb or .obj)
             val meshBytes = downloadBytes(meshUrl, hfToken)
-                ?: return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Could not download mesh from '${spaceId}' — auto-rigged locally!")
+                ?: return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Could not download mesh from '${spaceId}' — reconstructed 3D from your photo locally!")
 
             val parsedMesh = if (meshUrl.lowercase().contains(".obj")) {
                 MeshParsers.parseObj(meshBytes, analysis.palette.torsoPrimary)
@@ -106,7 +107,7 @@ object HuggingFaceGradioClient {
             }
 
             if (parsedMesh == null || parsedMesh.vertexCount == 0) {
-                return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Unsupported mesh chunk from '${spaceId}' — auto-rigged locally!")
+                return@withContext fallback(engine, characterName, analysis, bodyStyle, depthScale, "Unsupported mesh chunk from '${spaceId}' — reconstructed 3D from your photo locally!")
             }
 
             val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(50L)
@@ -130,8 +131,29 @@ object HuggingFaceGradioClient {
                 analysis = analysis,
                 bodyStyle = bodyStyle,
                 depthScale = depthScale,
-                reason = "HF Cloud (${spaceId}) unreachable (${e.javaClass.simpleName}) — auto-rigged locally for guaranteed speed!"
+                reason = "HF Cloud (${spaceId}) unreachable (${e.javaClass.simpleName}) — reconstructed 3D from your photo locally!"
             )
+        }
+    }
+
+    private fun buildGradioDataArray(engineId: String, fileObj: JSONObject): JSONArray {
+        return JSONArray().apply {
+            put(fileObj)
+            when (engineId) {
+                "triposr_hf" -> {
+                    put(true)  // do_remove_background
+                    put(0.85)  // foreground_ratio
+                    put(256)   // mc_resolution
+                }
+                "instantmesh_hf" -> {
+                    put(true)  // do_remove_background
+                }
+                "hunyuan3d_hf" -> {
+                    put(30)    // steps
+                    put(5.5)   // guidance_scale
+                }
+                else -> Unit
+            }
         }
     }
 
@@ -145,7 +167,7 @@ object HuggingFaceGradioClient {
     ): Cloud3DResult.FallbackToLocal {
         val localChar = OnDevice3DGenerator.generate(
             engineId = "autorig_humanoid",
-            engineName = "${engine.name} → AutoRig",
+            engineName = "${engine.name} → PhotoSculpt 3D",
             characterName = characterName,
             analysis = analysis,
             style = bodyStyle,
