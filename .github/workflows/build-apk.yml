@@ -63,23 +63,25 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
-      - name: Decode Release Keystore (if configured)
-        if: ${{ secrets.SIGNING_KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+      - name: Build Release APK (if signing secrets configured)
+        id: release_build
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
-        run: |
-          echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
-
-      - name: Build Release APK (if signing secrets configured)
-        if: ${{ secrets.SIGNING_KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
-        env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+        run: |
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            ./gradlew :app:assembleRelease --no-daemon
+            echo "has_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Signing secrets not configured; skipping release APK build."
+            echo "has_release=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload Release APK artifact (if built)
-        if: ${{ secrets.SIGNING_KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+        if: steps.release_build.outputs.has_release == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: RigForge3D-release-apk
