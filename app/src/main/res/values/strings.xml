@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">RigForge 3D</string>
+    <string name="studio_tagline">Open-Source Image-to-3D &amp; Motion Studio</string>
+    <string name="tab_forge">3D Forge</string>
+    <string name="tab_moves">Moves (36+)</string>
+    <string name="tab_export">Video Export</string>
+    <string name="pick_photo">Upload Photo</string>
+    <string name="generate_3d">Generate 3D Character</string>
+    <string name="export_mp4">Render &amp; Export MP4</string>
+    <string name="export_glb">Export .GLB 3D Model</string>
+    <string name="share_video">Share Video</string>
+    <string name="save_gallery">Save to Gallery</string>
+</resources>

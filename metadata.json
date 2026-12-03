@@ -1,0 +1,6 @@
+{
+  "name": "RigForge 3D",
+  "description": "Open-source Image-to-3D character generator with 36+ skeletal animations and hardware MP4 video export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
