@@ -1,6 +1,7 @@
 package com.example.engine
 
 import android.graphics.Bitmap
+import androidx.core.graphics.scale
 import com.example.model.BodyStyle
 import com.example.model.ImageTo3DEngine
 import com.example.model.RigPartId
@@ -66,7 +67,7 @@ object HuggingFaceGradioClient {
             val baseUrl = "https://$slug.hf.space"
 
             // Encode resized image as PNG
-            val scaled = Bitmap.createScaledBitmap(bitmap, 512, 512, true)
+            val scaled = bitmap.scale(512, 512)
             val pngStream = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.PNG, 92, pngStream)
             if (scaled !== bitmap) scaled.recycle()

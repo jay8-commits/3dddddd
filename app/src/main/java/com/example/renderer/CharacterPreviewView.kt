@@ -2,6 +2,7 @@ package com.example.renderer
 
 import android.content.Context
 import android.opengl.GLSurfaceView
+import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import androidx.compose.runtime.Composable
@@ -17,14 +18,20 @@ import com.example.model.RiggedCharacter
 import com.example.model.StageBackdrop
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
 
-class InteractiveCharacterGLView(
+class InteractiveCharacterGLView @JvmOverloads constructor(
     context: Context,
-    val renderer: GlCharacterRenderer
-) : GLSurfaceView(context) {
+    attrs: AttributeSet? = null,
+    val renderer: GlCharacterRenderer = GlCharacterRenderer()
+) : GLSurfaceView(context, attrs) {
+
+    constructor(context: Context, renderer: GlCharacterRenderer) : this(context, null, renderer)
 
     private var prevX = 0f
     private var prevY = 0f
+    private var downX = 0f
+    private var downY = 0f
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
@@ -51,12 +58,19 @@ class InteractiveCharacterGLView(
         renderMode = RENDERMODE_CONTINUOUSLY
     }
 
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 prevX = event.x
                 prevY = event.y
+                downX = event.x
+                downY = event.y
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
             MotionEvent.ACTION_MOVE -> {
@@ -69,7 +83,13 @@ class InteractiveCharacterGLView(
                 prevX = event.x
                 prevY = event.y
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                if (abs(event.x - downX) < 12f && abs(event.y - downY) < 12f) {
+                    performClick()
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
                 parent?.requestDisallowInterceptTouchEvent(false)
             }
         }

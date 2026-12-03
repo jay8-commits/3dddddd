@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.annotation.DrawableRes
+import androidx.core.graphics.scale
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
@@ -478,11 +479,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val maxDim = maxOf(raw.width, raw.height)
                 if (maxDim > 1024) {
                     val scale = 1024f / maxDim
-                    val scaled = Bitmap.createScaledBitmap(
-                        raw,
+                    val scaled = raw.scale(
                         (raw.width * scale).toInt().coerceAtLeast(1),
-                        (raw.height * scale).toInt().coerceAtLeast(1),
-                        true
+                        (raw.height * scale).toInt().coerceAtLeast(1)
                     )
                     if (scaled !== raw) raw.recycle()
                     scaled

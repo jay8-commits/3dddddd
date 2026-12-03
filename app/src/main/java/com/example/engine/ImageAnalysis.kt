@@ -2,6 +2,7 @@ package com.example.engine
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.core.graphics.scale
 import com.example.model.CharacterPalette
 import kotlin.math.abs
 import kotlin.math.max
@@ -21,7 +22,7 @@ data class AnalyzedImage(
 object ImageAnalyzer {
 
     fun analyze(bitmap: Bitmap, targetWidth: Int = 96, targetHeight: Int = 128): AnalyzedImage {
-        val scaled = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+        val scaled = bitmap.scale(targetWidth, targetHeight)
         val w = scaled.width
         val h = scaled.height
         val pixels = IntArray(w * h)

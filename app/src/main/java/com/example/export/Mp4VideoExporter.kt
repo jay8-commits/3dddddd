@@ -1,5 +1,6 @@
 package com.example.export
 
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -158,8 +159,16 @@ object Mp4VideoExporter {
 
             val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
             eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+            if (eglContext === EGL14.EGL_NO_CONTEXT) {
+                throw IllegalStateException("Failed to create EGLContext")
+            }
             eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, inputSurface, intArrayOf(EGL14.EGL_NONE), 0)
-            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            if (eglSurface === EGL14.EGL_NO_SURFACE) {
+                throw IllegalStateException("Failed to create EGLSurface")
+            }
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                throw IllegalStateException("eglMakeCurrent failed")
+            }
 
             val offscreenRenderer = GlCharacterRenderer().apply {
                 initGl()
@@ -283,7 +292,12 @@ object Mp4VideoExporter {
             }
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return@withContext false
-            resolver.openOutputStream(uri)?.use { out ->
+            val outStream = resolver.openOutputStream(uri)
+            if (outStream == null) {
+                resolver.delete(uri, null, null)
+                return@withContext false
+            }
+            outStream.use { out ->
                 srcFile.inputStream().use { inp -> inp.copyTo(out) }
             }
             values.clear()
@@ -318,7 +332,12 @@ object Mp4VideoExporter {
             }
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@withContext false
-            resolver.openOutputStream(uri)?.use { out ->
+            val outStream = resolver.openOutputStream(uri)
+            if (outStream == null) {
+                resolver.delete(uri, null, null)
+                return@withContext false
+            }
+            outStream.use { out ->
                 srcFile.inputStream().use { inp -> inp.copyTo(out) }
             }
             values.clear()
@@ -338,8 +357,12 @@ object Mp4VideoExporter {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(context.contentResolver, file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, chooserTitle))
+        val chooser = Intent.createChooser(intent, chooserTitle).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(chooser)
     }
 }
