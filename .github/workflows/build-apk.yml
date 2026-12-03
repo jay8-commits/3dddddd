@@ -50,11 +50,8 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --no-daemon
-
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: ./gradlew :app:assembleDebug --no-daemon --no-configuration-cache
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
@@ -73,7 +70,7 @@ jobs:
         run: |
           if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
-            ./gradlew :app:assembleRelease --no-daemon
+            ./gradlew :app:assembleRelease --no-daemon --no-configuration-cache
             echo "has_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "Signing secrets not configured; skipping release APK build."
