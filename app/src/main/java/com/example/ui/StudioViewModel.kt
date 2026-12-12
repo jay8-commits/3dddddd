@@ -167,6 +167,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun selectEngine(engineId: String) {
         _uiState.update { it.copy(selectedEngineId = engineId) }
         viewModelScope.launch { prefsStore.saveSelectedEngine(engineId) }
+        if (_uiState.value.previewBitmap != null &&
+            OpenSource3DEngines.findById(engineId).runtimeType == EngineRuntimeType.ON_DEVICE_INSTANT
+        ) {
+            generate3DCharacter()
+        }
     }
 
     fun setEngineFilter(filter: EngineFilter) {
@@ -233,7 +238,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 it.copy(
                                     isGenerating3D = false,
                                     character = res.character,
-                                    generationBanner = "3D model ready from ${engine.name}!"
+                                    generationBanner = "3D model ready from ${engine.name}!",
+                                    statusSnackbar = "3D mesh ready from ${engine.name}!"
                                 )
                             }
                         }
@@ -242,7 +248,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 it.copy(
                                     isGenerating3D = false,
                                     character = res.character,
-                                    generationBanner = res.cloudNotice
+                                    generationBanner = res.cloudNotice,
+                                    statusSnackbar = res.cloudNotice
                                 )
                             }
                         }
@@ -459,7 +466,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private fun loadBitmapFromUri(uri: Uri): Bitmap? {
         val resolver = getApplication<Application>().contentResolver
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decoded = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val src = ImageDecoder.createSource(resolver, uri)
                 ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -488,6 +495,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     raw
                 }
+            }
+            if (decoded.config != Bitmap.Config.ARGB_8888) {
+                val argb = decoded.copy(Bitmap.Config.ARGB_8888, false)
+                if (argb !== decoded) decoded.recycle()
+                argb
+            } else {
+                decoded
             }
         } catch (_: Exception) {
             null

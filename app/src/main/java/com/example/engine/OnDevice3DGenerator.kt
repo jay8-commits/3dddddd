@@ -1,12 +1,14 @@
 package com.example.engine
 
 import com.example.model.BodyStyle
+import com.example.model.CharacterPalette
 import com.example.model.MeshData
 import com.example.model.RigPartId
 import com.example.model.RiggedCharacter
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -22,14 +24,31 @@ object OnDevice3DGenerator {
         analysis: AnalyzedImage,
         style: BodyStyle,
         depthScale: Float,
-        sourceNote: String = "Reconstructed from photo on-device"
+        sourceNote: String = "Volumetric 3D reconstructed from photo on-device"
     ): RiggedCharacter {
         val start = System.currentTimeMillis()
+        val space = createPhotoSpace(analysis, style, depthScale)
+        val seg = segmentPhotoAnatomy(analysis, space)
+
         val parts = when (engineId) {
-            "depth_relief_3d" -> buildPhotoMeshUnified(analysis, style, depthScale)
-            "voxel_craft_3d" -> buildPhotoVoxelRig(analysis, style, depthScale)
-            "facet_lowpoly_3d" -> buildPhotoSurfaceRig(analysis, style, depthScale, gridStep = 3)
-            else -> buildPhotoSurfaceRig(analysis, style, depthScale, gridStep = 1)
+            "depth_relief_3d" -> buildPhotoMeshUnified(analysis, space, seg)
+            "voxel_craft_3d" -> buildPhotoVoxelRig(analysis, space, seg)
+            "facet_lowpoly_3d" -> buildVolumetricLoftedRig(
+                analysis = analysis,
+                space = space,
+                seg = seg,
+                radialSegs = 8,
+                rowStep = 3,
+                smoothShading = false
+            )
+            else -> buildVolumetricLoftedRig(
+                analysis = analysis,
+                space = space,
+                seg = seg,
+                radialSegs = 20,
+                rowStep = 2,
+                smoothShading = true
+            )
         }
         val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(12L)
         return RiggedCharacter(
@@ -42,15 +61,164 @@ object OnDevice3DGenerator {
             parts = parts,
             palette = analysis.palette,
             bodyStyle = style,
-            generationMs = elapsed
+            generationMs = elapsed,
+            partPivots = if (engineId == "depth_relief_3d") emptyMap() else seg.pivots,
+            armRestOutwardDeg = if (engineId == "depth_relief_3d") 0f else seg.armRestOutwardDeg
         )
     }
 
+    /**
+     * Auto-rigs an external unified cloud mesh (GLB/OBJ normalized Y=0..1.70) into articulated limbs
+     * when it matches an upright humanoid/biped silhouette, so cloud meshes perform all 36+ moves.
+     */
+    fun autoRigCloudMeshIfHumanoid(
+        mesh: MeshData,
+        palette: CharacterPalette
+    ): Pair<Map<RigPartId, MeshData>, Pair<Map<RigPartId, FloatArray>, Float>>? {
+        val pos = mesh.positions
+        val norm = mesh.normals
+        val col = mesh.colors
+        val triCount = pos.size / 9
+        if (triCount < 24) return null
+
+        var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+        var leftLegPts = 0; var rightLegPts = 0
+        var leftArmPts = 0; var rightArmPts = 0
+
+        var vIdx = 0
+        while (vIdx + 2 < pos.size) {
+            val x = pos[vIdx]
+            val y = pos[vIdx + 1]
+            if (x < minX) minX = x; if (x > maxX) maxX = x
+            if (y < minY) minY = y; if (y > maxY) maxY = y
+            if (y in 0.12f..0.72f) {
+                if (x < -0.04f && x > -0.26f) rightLegPts++
+                if (x > 0.04f && x < 0.26f) leftLegPts++
+            }
+            if (y in 0.72f..1.38f) {
+                if (x > 0.25f) leftArmPts++
+                if (x < -0.25f) rightArmPts++
+            }
+            vIdx += 3
+        }
+
+        val spanY = maxY - minY
+        if (spanY < 0.8f || leftLegPts < 10 || rightLegPts < 10) return null
+
+        // Estimate torso width near chest center
+        val torsoLimit = ((maxX - minX) * 0.20f).coerceIn(0.16f, 0.28f)
+        val hasSeparatedArms = leftArmPts >= 8 && rightArmPts >= 8
+        val headY = minY + spanY * 0.79f
+        val chestY = minY + spanY * 0.62f
+        val pelvisTopY = minY + spanY * 0.50f
+        val crotchY = minY + spanY * 0.45f
+        val kneeY = minY + spanY * 0.25f
+        val ankleY = minY + spanY * 0.08f
+
+        val pivots = mapOf(
+            RigPartId.PELVIS to floatArrayOf(0f, minY + spanY * 0.46f, 0f),
+            RigPartId.TORSO to floatArrayOf(0f, pelvisTopY, 0f),
+            RigPartId.CHEST to floatArrayOf(0f, chestY, 0f),
+            RigPartId.ACCESSORY_BACK to floatArrayOf(0f, chestY, 0f),
+            RigPartId.HEAD to floatArrayOf(0f, headY, 0f),
+            RigPartId.UPPER_ARM_L to floatArrayOf(torsoLimit, minY + spanY * 0.75f, 0f),
+            RigPartId.FOREARM_L to floatArrayOf(torsoLimit + 0.14f, minY + spanY * 0.58f, 0f),
+            RigPartId.HAND_L to floatArrayOf(torsoLimit + 0.24f, minY + spanY * 0.45f, 0f),
+            RigPartId.UPPER_ARM_R to floatArrayOf(-torsoLimit, minY + spanY * 0.75f, 0f),
+            RigPartId.FOREARM_R to floatArrayOf(-torsoLimit - 0.14f, minY + spanY * 0.58f, 0f),
+            RigPartId.HAND_R to floatArrayOf(-torsoLimit - 0.24f, minY + spanY * 0.45f, 0f),
+            RigPartId.THIGH_L to floatArrayOf(0.11f, crotchY, 0f),
+            RigPartId.SHIN_L to floatArrayOf(0.11f, kneeY, 0f),
+            RigPartId.FOOT_L to floatArrayOf(0.11f, ankleY, 0f),
+            RigPartId.THIGH_R to floatArrayOf(-0.11f, crotchY, 0f),
+            RigPartId.SHIN_R to floatArrayOf(-0.11f, kneeY, 0f),
+            RigPartId.FOOT_R to floatArrayOf(-0.11f, ankleY, 0f)
+        )
+
+        val buckets = mutableMapOf<RigPartId, ArrayList<Float>>()
+        val normBuckets = mutableMapOf<RigPartId, ArrayList<Float>>()
+        val colBuckets = mutableMapOf<RigPartId, ArrayList<Float>>()
+        fun ensureBucket(id: RigPartId) {
+            buckets.getOrPut(id) { ArrayList() }
+            normBuckets.getOrPut(id) { ArrayList() }
+            colBuckets.getOrPut(id) { ArrayList() }
+        }
+
+        val armLOutX = ArrayList<Float>()
+        val armLOutY = ArrayList<Float>()
+
+        for (t in 0 until triCount) {
+            val base = t * 9
+            val cx = (pos[base] + pos[base + 3] + pos[base + 6]) / 3f
+            val cy = (pos[base + 1] + pos[base + 4] + pos[base + 7]) / 3f
+
+            val part = when {
+                cy >= headY -> RigPartId.HEAD
+                cy < crotchY -> {
+                    val left = cx >= 0f
+                    when {
+                        cy >= kneeY -> if (left) RigPartId.THIGH_L else RigPartId.THIGH_R
+                        cy >= ankleY -> if (left) RigPartId.SHIN_L else RigPartId.SHIN_R
+                        else -> if (left) RigPartId.FOOT_L else RigPartId.FOOT_R
+                    }
+                }
+                hasSeparatedArms && abs(cx) > torsoLimit && cy in crotchY..headY -> {
+                    val left = cx > 0f
+                    if (left) { armLOutX.add(cx); armLOutY.add(cy) }
+                    val shoulderP = pivots[if (left) RigPartId.UPPER_ARM_L else RigPartId.UPPER_ARM_R]!!
+                    val dist = sqrt((cx - shoulderP[0]) * (cx - shoulderP[0]) + (cy - shoulderP[1]) * (cy - shoulderP[1]))
+                    when {
+                        dist < 0.24f -> if (left) RigPartId.UPPER_ARM_L else RigPartId.UPPER_ARM_R
+                        dist < 0.45f -> if (left) RigPartId.FOREARM_L else RigPartId.FOREARM_R
+                        else -> if (left) RigPartId.HAND_L else RigPartId.HAND_R
+                    }
+                }
+                cy >= chestY -> RigPartId.CHEST
+                cy >= pelvisTopY -> RigPartId.TORSO
+                else -> RigPartId.PELVIS
+            }
+
+            ensureBucket(part)
+            val origin = pivots[part] ?: floatArrayOf(0f, 0f, 0f)
+            val pb = buckets[part]!!
+            val nb = normBuckets[part]!!
+            val cb = colBuckets[part]!!
+            for (k in 0..2) {
+                val vi = base + k * 3
+                pb.add(pos[vi] - origin[0])
+                pb.add(pos[vi + 1] - origin[1])
+                pb.add(pos[vi + 2] - origin[2])
+                nb.add(norm[vi]); nb.add(norm[vi + 1]); nb.add(norm[vi + 2])
+                cb.add(col[vi]); cb.add(col[vi + 1]); cb.add(col[vi + 2])
+            }
+        }
+
+        val partsMap = buckets.mapValues { (id, pList) ->
+            MeshData(
+                positions = pList.toFloatArray(),
+                normals = normBuckets[id]!!.toFloatArray(),
+                colors = colBuckets[id]!!.toFloatArray()
+            )
+        }.filterValues { it.vertexCount > 0 }
+
+        if (partsMap.size < 4) return null
+
+        val armOutDeg = if (armLOutX.isNotEmpty()) {
+            val s = pivots[RigPartId.UPPER_ARM_L]!!
+            val avgX = armLOutX.average().toFloat()
+            val avgY = armLOutY.average().toFloat()
+            (atan2(abs(avgX - s[0]), max(0.05f, s[1] - avgY)) * 180f / PI.toFloat()).coerceIn(0f, 75f)
+        } else 0f
+
+        return partsMap to (pivots to armOutDeg)
+    }
+
     private data class PhotoSpace(
-        val minX: Float,
-        val maxX: Float,
-        val minY: Float,
-        val maxY: Float,
+        val minX: Int,
+        val maxX: Int,
+        val minY: Int,
+        val maxY: Int,
         val centerX: Float,
         val spanX: Float,
         val spanY: Float,
@@ -60,309 +228,1009 @@ object OnDevice3DGenerator {
     ) {
         fun vNorm(y: Int): Float = ((y - minY) / spanY).coerceIn(0f, 1f)
 
-        fun worldX(x: Int, y: Int): Float {
-            val v = vNorm(y)
+        fun worldX(x: Float, y: Float): Float {
+            val v = ((y - minY) / spanY).coerceIn(0f, 1f)
             val widthMult = when {
-                v < 0.27f -> style.headScale * 0.96f
-                v < 0.52f -> style.shoulderScale * 0.96f
+                v < 0.24f -> style.headScale * 0.96f
+                v < 0.54f -> style.shoulderScale * 0.96f
                 else -> style.limbThickness * 0.96f
             }
             return (x - centerX) * scale * widthMult
         }
 
-        fun worldY(y: Int): Float = ((maxY - y) * scale).coerceAtLeast(0f)
+        fun worldX(x: Int, y: Int): Float = worldX(x.toFloat(), y.toFloat())
+        fun worldY(y: Float): Float = ((maxY - y) * scale).coerceAtLeast(0f)
+        fun worldY(y: Int): Float = worldY(y.toFloat())
 
-        fun worldZ(depthVal: Float): Float {
-            val styleDepth = (0.85f + 0.15f * style.limbThickness)
-            return depthVal * zAmp * styleDepth
-        }
+        fun worldDepthScale(): Float = (0.88f + 0.14f * style.limbThickness) * zAmp
     }
+
+    private data class RowRun(val startX: Int, val endX: Int) {
+        val width: Int get() = endX - startX + 1
+        val midX: Float get() = (startX + endX) * 0.5f
+    }
+
+    private data class PhotoSegmentation(
+        val partGrid: Array<RigPartId>,
+        val pivots: Map<RigPartId, FloatArray>,
+        val armRestOutwardDeg: Float,
+        val armLAxis: FloatArray, // [sx, sy, dx, dy] in world space
+        val armRAxis: FloatArray
+    )
 
     private fun createPhotoSpace(analysis: AnalyzedImage, style: BodyStyle, depthScale: Float): PhotoSpace {
         val w = analysis.width
         val h = analysis.height
-        val minX = analysis.fgBoundingBox[0] * w
-        val minY = analysis.fgBoundingBox[1] * h
-        val maxX = analysis.fgBoundingBox[2] * w
-        val maxY = analysis.fgBoundingBox[3] * h
-        val spanY = max(2f, maxY - minY)
-        val spanX = max(2f, maxX - minX)
+        val minX = (analysis.fgBoundingBox[0] * w).toInt().coerceIn(0, w - 1)
+        val minY = (analysis.fgBoundingBox[1] * h).toInt().coerceIn(0, h - 1)
+        val maxX = (analysis.fgBoundingBox[2] * w).toInt().coerceIn(minX + 1, w - 1)
+        val maxY = (analysis.fgBoundingBox[3] * h).toInt().coerceIn(minY + 1, h - 1)
+        val spanY = max(2f, (maxY - minY).toFloat())
+        val spanX = max(2f, (maxX - minX).toFloat())
         val centerX = (minX + maxX) * 0.5f
 
-        // Normalize standing height to 1.72m while preventing extreme horizontal stretch on wide photos
         val rawScale = 1.72f / spanY
         val maxScaleForWidth = 1.65f / spanX
-        val scale = min(rawScale, maxScaleForWidth * 1.35f)
-        val zAmp = 0.28f * depthScale.coerceIn(0.45f, 2.0f)
+        val scale = min(rawScale, maxScaleForWidth * 1.42f)
+        val zAmp = depthScale.coerceIn(0.45f, 2.0f)
 
-        return PhotoSpace(minX, maxX, minY, maxY, centerX, spanX, spanY, scale, zAmp, style)
-    }
-
-    private fun jointOrigin(partId: RigPartId, style: BodyStyle): FloatArray {
-        val ss = style.shoulderScale
-        val lt = style.limbThickness
-        val hipX = 0.115f * lt
-        val shoulderX = 0.235f * ss
-        return when (partId) {
-            RigPartId.PELVIS -> floatArrayOf(0f, 0.77f, 0f)
-            RigPartId.TORSO -> floatArrayOf(0f, 0.85f, 0f)
-            RigPartId.CHEST -> floatArrayOf(0f, 1.05f, 0f)
-            RigPartId.ACCESSORY_BACK -> floatArrayOf(0f, 1.05f, 0f)
-            RigPartId.HEAD -> floatArrayOf(0f, 1.32f, 0f)
-            RigPartId.UPPER_ARM_L -> floatArrayOf(shoulderX, 1.26f, 0f)
-            RigPartId.FOREARM_L -> floatArrayOf(shoulderX, 1.01f, 0f)
-            RigPartId.HAND_L -> floatArrayOf(shoulderX, 0.77f, 0f)
-            RigPartId.UPPER_ARM_R -> floatArrayOf(-shoulderX, 1.26f, 0f)
-            RigPartId.FOREARM_R -> floatArrayOf(-shoulderX, 1.01f, 0f)
-            RigPartId.HAND_R -> floatArrayOf(-shoulderX, 0.77f, 0f)
-            RigPartId.THIGH_L -> floatArrayOf(hipX, 0.73f, 0f)
-            RigPartId.SHIN_L -> floatArrayOf(hipX, 0.39f, 0f)
-            RigPartId.FOOT_L -> floatArrayOf(hipX, 0.05f, 0f)
-            RigPartId.THIGH_R -> floatArrayOf(-hipX, 0.73f, 0f)
-            RigPartId.SHIN_R -> floatArrayOf(-hipX, 0.39f, 0f)
-            RigPartId.FOOT_R -> floatArrayOf(-hipX, 0.05f, 0f)
-            RigPartId.FULL_MESH_BODY -> floatArrayOf(0f, 0f, 0f)
-        }
+        return PhotoSpace(
+            minX = minX,
+            maxX = maxX,
+            minY = minY,
+            maxY = maxY,
+            centerX = centerX,
+            spanX = spanX,
+            spanY = spanY,
+            scale = scale,
+            zAmp = zAmp,
+            style = style
+        )
     }
 
     /**
-     * Maps a foreground silhouette coordinate into an articulated skeletal bone
-     * based on its height fraction and horizontal distance from center torso.
+     * Cleanly separates head, neck, diagonal anatomical shoulders, torso, pelvis, legs,
+     * and A-pose/T-pose/neutral arms subdivided along their true 2D bone axis.
      */
-    private fun assignPartForCell(wx: Float, vNorm: Float, spanXWorld: Float): RigPartId {
-        val armThreshold = (spanXWorld * 0.25f).coerceIn(0.14f, 0.34f)
-        return when {
-            vNorm < 0.27f -> RigPartId.HEAD
-            vNorm < 0.56f -> {
-                if (wx > armThreshold) {
-                    when {
-                        vNorm < 0.38f -> RigPartId.UPPER_ARM_L
-                        vNorm < 0.49f -> RigPartId.FOREARM_L
-                        else -> RigPartId.HAND_L
-                    }
-                } else if (wx < -armThreshold) {
-                    when {
-                        vNorm < 0.38f -> RigPartId.UPPER_ARM_R
-                        vNorm < 0.49f -> RigPartId.FOREARM_R
-                        else -> RigPartId.HAND_R
-                    }
-                } else {
-                    when {
-                        vNorm < 0.42f -> RigPartId.CHEST
-                        vNorm < 0.51f -> RigPartId.TORSO
-                        else -> RigPartId.PELVIS
-                    }
-                }
-            }
-            vNorm < 0.61f -> RigPartId.PELVIS
-            else -> {
-                val isLeft = wx >= 0f
-                when {
-                    vNorm < 0.77f -> if (isLeft) RigPartId.THIGH_L else RigPartId.THIGH_R
-                    vNorm < 0.93f -> if (isLeft) RigPartId.SHIN_L else RigPartId.SHIN_R
-                    else -> if (isLeft) RigPartId.FOOT_L else RigPartId.FOOT_R
-                }
-            }
-        }
-    }
-
-    /**
-     * Reconstructs the uploaded photo into a 3D volumetric sculpted character split across
-     * the 17 articulated skeleton parts so all 36+ animations deform the real character.
-     */
-    private fun buildPhotoSurfaceRig(
-        analysis: AnalyzedImage,
-        style: BodyStyle,
-        depthScale: Float,
-        gridStep: Int
-    ): Map<RigPartId, MeshData> {
+    private fun segmentPhotoAnatomy(analysis: AnalyzedImage, space: PhotoSpace): PhotoSegmentation {
         val w = analysis.width
         val h = analysis.height
         val mask = analysis.foregroundMask
-        val depth = analysis.depthMap
-        val pixels = analysis.pixels
-        val space = createPhotoSpace(analysis, style, depthScale)
-        val spanXWorld = space.spanX * space.scale
+        val minY = space.minY
+        val maxY = space.maxY
+        val spanY = space.spanY
 
-        val builders = mutableMapOf<RigPartId, MeshBuilder>()
-        fun builderFor(part: RigPartId): MeshBuilder = builders.getOrPut(part) { MeshBuilder() }
-
-        fun addTriToPart(
-            part: RigPartId,
-            x1: Float, y1: Float, z1: Float,
-            x2: Float, y2: Float, z2: Float,
-            x3: Float, y3: Float, z3: Float,
-            c1: Int, c2: Int, c3: Int
-        ) {
-            val o = jointOrigin(part, style)
-            builderFor(part).addColoredTri(
-                x1 - o[0], y1 - o[1], z1 - o[2],
-                x2 - o[0], y2 - o[1], z2 - o[2],
-                x3 - o[0], y3 - o[1], z3 - o[2],
-                c1, c2, c3
-            )
-        }
-
-        fun addQuadToPart(
-            part: RigPartId,
-            x1: Float, y1: Float, z1: Float,
-            x2: Float, y2: Float, z2: Float,
-            x3: Float, y3: Float, z3: Float,
-            x4: Float, y4: Float, z4: Float,
-            color: Int
-        ) {
-            val o = jointOrigin(part, style)
-            builderFor(part).addColoredQuad(
-                x1 - o[0], y1 - o[1], z1 - o[2],
-                x2 - o[0], y2 - o[1], z2 - o[2],
-                x3 - o[0], y3 - o[1], z3 - o[2],
-                x4 - o[0], y4 - o[1], z4 - o[2],
-                color
-            )
-        }
-
-        val yStart = max(0, space.minY.toInt() - gridStep)
-        val yEnd = min(h - 1 - gridStep, space.maxY.toInt() + gridStep)
-        val xStart = max(0, space.minX.toInt() - gridStep)
-        val xEnd = min(w - 1 - gridStep, space.maxX.toInt() + gridStep)
-
-        var y = yStart
-        while (y < yEnd) {
-            val yNext = min(h - 1, y + gridStep)
-            var x = xStart
-            while (x < xEnd) {
-                val xNext = min(w - 1, x + gridStep)
-                val i00 = y * w + x
-                val i10 = y * w + xNext
-                val i01 = yNext * w + x
-                val i11 = yNext * w + xNext
-
-                val m00 = mask[i00]
-                val m10 = mask[i10]
-                val m01 = mask[i01]
-                val m11 = mask[i11]
-
-                if (m00 || m10 || m01 || m11) {
-                    val x0 = space.worldX(x, y); val x1 = space.worldX(xNext, y)
-                    val y0 = space.worldY(y); val y1 = space.worldY(yNext)
-                    val z00 = if (m00) space.worldZ(depth[i00]) else 0f
-                    val z10 = if (m10) space.worldZ(depth[i10]) else 0f
-                    val z01 = if (m01) space.worldZ(depth[i01]) else 0f
-                    val z11 = if (m11) space.worldZ(depth[i11]) else 0f
-
-                    val c00 = pixels[i00]
-                    val c10 = pixels[i10]
-                    val c01 = pixels[i01]
-                    val c11 = pixels[i11]
-
-                    val midX = (x0 + x1) * 0.5f
-                    val midV = space.vNorm((y + yNext) / 2)
-                    val part = assignPartForCell(midX, midV, spanXWorld)
-
-                    // Smooth front & volumetric rounded back surface
-                    if (m00 && m01 && m11) {
-                        addTriToPart(part, x0, y0, z00, x0, y1, z01, x1, y1, z11, c00, c01, c11)
-                        addTriToPart(part, x0, y0, -z00, x1, y1, -z11, x0, y1, -z01, darken(c00, 0.82f), darken(c11, 0.82f), darken(c01, 0.82f))
-                    }
-                    if (m00 && m11 && m10) {
-                        addTriToPart(part, x0, y0, z00, x1, y1, z11, x1, y0, z10, c00, c11, c10)
-                        addTriToPart(part, x0, y0, -z00, x1, y0, -z10, x1, y1, -z11, darken(c00, 0.82f), darken(c10, 0.82f), darken(c11, 0.82f))
-                    }
-
-                    // Watertight 4-direction perimeter side walls (left/right & top/bottom edges)
-                    if (m00 && m01 && !m10 && !m11) {
-                        addQuadToPart(part, x0, y0, z00, x0, y0, -z00, x0, y1, -z01, x0, y1, z01, darken(c00, 0.90f))
-                    } else if (!m00 && !m01 && m10 && m11) {
-                        addQuadToPart(part, x1, y0, -z10, x1, y0, z10, x1, y1, z11, x1, y1, -z11, darken(c10, 0.90f))
-                    }
-                    if (m00 && m10 && !m01 && !m11) {
-                        addQuadToPart(part, x0, y0, -z00, x0, y0, z00, x1, y0, z10, x1, y0, -z10, darken(c00, 0.90f))
-                    } else if (!m00 && !m10 && m01 && m11) {
-                        addQuadToPart(part, x0, y1, z01, x0, y1, -z01, x1, y1, -z11, x1, y1, z11, darken(c01, 0.90f))
-                    }
-
-                    // Close cross-part seams subtly so limbs stay solid when rotated individually
-                    val leftNeighborFg = x - gridStep >= 0 && mask[y * w + (x - gridStep)]
-                    val rightNeighborFg = xNext + gridStep < w && mask[y * w + (xNext + gridStep)]
-                    val topNeighborFg = y - gridStep >= 0 && mask[(y - gridStep) * w + x]
-                    val botNeighborFg = yNext + gridStep < h && mask[(yNext + gridStep) * w + x]
-                    if (m00 && !leftNeighborFg) {
-                        addQuadToPart(part, x0, y0, -z00, x0, y0, z00, x0, y1, z01, x0, y1, -z01, darken(c00, 0.90f))
-                    }
-                    if (m10 && !rightNeighborFg) {
-                        addQuadToPart(part, x1, y0, z10, x1, y0, -z10, x1, y1, -z11, x1, y1, z11, darken(c10, 0.90f))
-                    }
-                    if (m00 && !topNeighborFg) {
-                        addQuadToPart(part, x0, y0, z00, x0, y0, -z00, x1, y0, -z10, x1, y0, z10, darken(c00, 0.92f))
-                    }
-                    if (m01 && !botNeighborFg) {
-                        addQuadToPart(part, x0, y1, -z01, x0, y1, z01, x1, y1, z11, x1, y1, -z11, darken(c01, 0.88f))
-                    }
+        val rowRuns = Array(h) { y ->
+            val list = ArrayList<RowRun>(4)
+            var x = space.minX
+            while (x <= space.maxX) {
+                if (!mask[y * w + x]) {
+                    x++
+                    continue
                 }
-                x += gridStep
+                val start = x
+                while (x <= space.maxX && mask[y * w + x]) x++
+                list.add(RowRun(start, x - 1))
             }
-            y += gridStep
+            list
         }
 
-        // Ensure valid parts map (if an edge photo had empty center, build unified fallback)
-        val built = builders.mapValues { it.value.build() }.filterValues { it.vertexCount > 0 }
-        if (built.isEmpty()) {
-            return buildPhotoMeshUnified(analysis, style, depthScale)
+        // Spine center X from median of upper-body central runs
+        val centerSamples = ArrayList<Float>()
+        for (y in minY..maxY) {
+            val v = (y - minY) / spanY
+            if (v in 0.04f..0.46f && rowRuns[y].isNotEmpty()) {
+                val mainRun = rowRuns[y].minByOrNull { abs(it.midX - space.centerX) }
+                if (mainRun != null) centerSamples.add(mainRun.midX)
+            }
         }
-        return built
+        val spineCenterX = if (centerSamples.isNotEmpty()) {
+            centerSamples.sorted()[centerSamples.size / 2]
+        } else {
+            space.centerX
+        }
+
+        // Auto-detect neck Y (narrowest central run in vNorm 0.11..0.28)
+        var neckY = minY + (spanY * 0.21f).toInt()
+        var bestNeckWidth = Int.MAX_VALUE
+        for (y in (minY + (spanY * 0.11f).toInt())..(minY + (spanY * 0.28f).toInt())) {
+            val r = rowRuns.getOrNull(y)?.minByOrNull { abs(it.midX - spineCenterX) } ?: continue
+            if (r.width in 2 until bestNeckWidth) {
+                bestNeckWidth = r.width
+                neckY = y
+            }
+        }
+        val neckHalfW = (if (bestNeckWidth < Int.MAX_VALUE) bestNeckWidth * 0.5f else space.spanX * 0.07f)
+            .coerceAtLeast(2f)
+
+        // Find first armpit separation row and typical torso half-width
+        var armpitY = -1
+        val separatedTorsoWidths = ArrayList<Float>()
+        for (y in (neckY + 2)..(minY + (spanY * 0.56f).toInt())) {
+            val runs = rowRuns.getOrNull(y) ?: continue
+            if (runs.size >= 3) {
+                if (armpitY < 0) armpitY = y
+                val centerRun = runs.minByOrNull { abs(it.midX - spineCenterX) }
+                if (centerRun != null) separatedTorsoWidths.add(centerRun.width * 0.5f)
+            }
+        }
+        val torsoHalfW = if (separatedTorsoWidths.isNotEmpty()) {
+            separatedTorsoWidths.sorted()[separatedTorsoWidths.size / 2]
+        } else {
+            min(space.spanX * 0.20f, neckHalfW * 2.4f)
+        }
+        if (armpitY < 0) armpitY = minY + (spanY * 0.34f).toInt()
+
+        // Auto-detect crotch Y (first row in vNorm 0.43..0.66 with two symmetric inner leg runs)
+        var crotchY = minY + (spanY * 0.52f).toInt()
+        for (y in (minY + (spanY * 0.43f).toInt())..(minY + (spanY * 0.66f).toInt())) {
+            val runs = rowRuns.getOrNull(y) ?: continue
+            val hasLeftLeg = runs.any { it.endX < spineCenterX - 1f && it.width >= 3 }
+            val hasRightLeg = runs.any { it.startX > spineCenterX + 1f && it.width >= 3 }
+            if (hasLeftLeg && hasRightLeg) {
+                val innerRuns = runs.filter { abs(it.midX - spineCenterX) < torsoHalfW * 1.55f }
+                if (innerRuns.size >= 2) {
+                    crotchY = y
+                    break
+                }
+            }
+        }
+
+        val partGrid = Array(w * h) { RigPartId.TORSO }
+        val armLCoords = ArrayList<Pair<Int, Int>>()
+        val armRCoords = ArrayList<Pair<Int, Int>>()
+
+        val shoulderTopY = neckY + ((armpitY - neckY) * 0.36f).toInt()
+        for (y in 0 until h) {
+            val runs = rowRuns[y]
+            val centralRun = if (runs.isNotEmpty()) runs.minByOrNull { abs(it.midX - spineCenterX) } else null
+
+            // Keep trapezius/clavicle on CHEST above shoulderTopY, then slice cleanly at deltoid-chest socket
+            val shoulderT = ((y - shoulderTopY).toFloat() / max(1, armpitY - shoulderTopY)).coerceIn(0f, 1f)
+            val shoulderCutHalfW = torsoHalfW * (1.06f - 0.12f * shoulderT)
+
+            for (run in runs) {
+                for (x in run.startX..run.endX) {
+                    val idx = y * w + x
+                    val part = when {
+                        y <= neckY -> RigPartId.HEAD
+                        y >= crotchY -> {
+                            val isLeftLeg = if (runs.size >= 2) run.midX >= spineCenterX else x >= spineCenterX
+                            val legFrac = ((y - crotchY).toFloat() / max(1, maxY - crotchY)).coerceIn(0f, 1f)
+                            when {
+                                legFrac < 0.46f -> if (isLeftLeg) RigPartId.THIGH_L else RigPartId.THIGH_R
+                                legFrac < 0.84f -> if (isLeftLeg) RigPartId.SHIN_L else RigPartId.SHIN_R
+                                else -> if (isLeftLeg) RigPartId.FOOT_L else RigPartId.FOOT_R
+                            }
+                        }
+                        centralRun != null && run !== centralRun -> {
+                            if (run.midX > spineCenterX) {
+                                armLCoords.add(x to y)
+                                RigPartId.UPPER_ARM_L
+                            } else {
+                                armRCoords.add(x to y)
+                                RigPartId.UPPER_ARM_R
+                            }
+                        }
+                        else -> {
+                            val dxFromSpine = x - spineCenterX
+                            val inShoulderBridge = y in shoulderTopY..(armpitY + 4) && abs(dxFromSpine) > shoulderCutHalfW
+                            val inAttachedArm = runs.size == 1 && y > shoulderTopY && y < crotchY && abs(dxFromSpine) > torsoHalfW * 1.12f
+                            if (inShoulderBridge || inAttachedArm) {
+                                if (dxFromSpine > 0f) {
+                                    armLCoords.add(x to y)
+                                    RigPartId.UPPER_ARM_L
+                                } else {
+                                    armRCoords.add(x to y)
+                                    RigPartId.UPPER_ARM_R
+                                }
+                            } else {
+                                val torsoFrac = ((y - neckY).toFloat() / max(1, crotchY - neckY)).coerceIn(0f, 1f)
+                                when {
+                                    torsoFrac < 0.44f -> RigPartId.CHEST
+                                    torsoFrac < 0.78f -> RigPartId.TORSO
+                                    else -> RigPartId.PELVIS
+                                }
+                            }
+                        }
+                    }
+                    partGrid[idx] = part
+                }
+            }
+        }
+
+        // Subdivide arms along their true 2D vector (handles A-pose, T-pose, and arms-down!)
+        fun subdivideArmAlongAxis(
+            coords: List<Pair<Int, Int>>,
+            isLeft: Boolean,
+            upper: RigPartId,
+            fore: RigPartId,
+            hand: RigPartId
+        ): FloatArray {
+            val defaultSx = if (isLeft) space.worldX(spineCenterX + torsoHalfW, armpitY.toFloat())
+            else space.worldX(spineCenterX - torsoHalfW, armpitY.toFloat())
+            val defaultSy = space.worldY(neckY + (armpitY - neckY) * 0.45f)
+            if (coords.isEmpty()) {
+                return floatArrayOf(defaultSx, defaultSy, 0f, -1f)
+            }
+
+            // Shoulder anchor: innermost top pixels of this arm near neck/armpit
+            val shCandidates = coords.sortedBy { (x, y) ->
+                val distSpine = abs(x - spineCenterX)
+                distSpine * 1.2f + (y - neckY) * 1.0f
+            }.take(max(4, coords.size / 14))
+            val shPxX = shCandidates.map { it.first }.average().toFloat()
+            val shPxY = shCandidates.map { it.second }.average().toFloat()
+
+            // Fingertip anchor: farthest pixels from shoulder
+            var maxDist2 = 1f
+            val distList = FloatArray(coords.size)
+            for (i in coords.indices) {
+                val (px, py) = coords[i]
+                val dx = px - shPxX
+                val dy = py - shPxY
+                val d = sqrt(dx * dx + dy * dy)
+                distList[i] = d
+                if (d > maxDist2) maxDist2 = d
+            }
+            val tipCandidates = coords.indices.sortedByDescending { distList[it] }.take(max(3, coords.size / 18))
+            val tipPxX = tipCandidates.map { coords[it].first }.average().toFloat()
+            val tipPxY = tipCandidates.map { coords[it].second }.average().toFloat()
+
+            val sx = space.worldX(shPxX, shPxY)
+            val sy = space.worldY(shPxY)
+            val tx = space.worldX(tipPxX, tipPxY)
+            val ty = space.worldY(tipPxY)
+            val vx = tx - sx
+            val vy = ty - sy
+            val vLen = sqrt(vx * vx + vy * vy).coerceAtLeast(0.05f)
+            val ux = vx / vLen
+            val uy = vy / vLen
+
+            for (i in coords.indices) {
+                val (px, py) = coords[i]
+                val wx = space.worldX(px, py)
+                val wy = space.worldY(py)
+                val proj = ((wx - sx) * ux + (wy - sy) * uy) / vLen
+                partGrid[py * w + px] = when {
+                    proj < 0.42f -> upper
+                    proj < 0.78f -> fore
+                    else -> hand
+                }
+            }
+
+            return floatArrayOf(sx, sy, ux, uy)
+        }
+
+        val armLAxis = subdivideArmAlongAxis(armLCoords, true, RigPartId.UPPER_ARM_L, RigPartId.FOREARM_L, RigPartId.HAND_L)
+        val armRAxis = subdivideArmAlongAxis(armRCoords, false, RigPartId.UPPER_ARM_R, RigPartId.FOREARM_R, RigPartId.HAND_R)
+
+        // Compute world-space bounding centroids for pivots
+        val minWx = HashMap<RigPartId, Float>()
+        val maxWx = HashMap<RigPartId, Float>()
+        val minWy = HashMap<RigPartId, Float>()
+        val maxWy = HashMap<RigPartId, Float>()
+        val sumWx = HashMap<RigPartId, Float>()
+        val countMap = HashMap<RigPartId, Int>()
+
+        for (y in space.minY..space.maxY) {
+            for (x in space.minX..space.maxX) {
+                val idx = y * w + x
+                if (!mask[idx]) continue
+                val part = partGrid[idx]
+                val wx = space.worldX(x, y)
+                val wy = space.worldY(y)
+                minWx[part] = min(minWx[part] ?: Float.MAX_VALUE, wx)
+                maxWx[part] = max(maxWx[part] ?: -Float.MAX_VALUE, wx)
+                minWy[part] = min(minWy[part] ?: Float.MAX_VALUE, wy)
+                maxWy[part] = max(maxWy[part] ?: -Float.MAX_VALUE, wy)
+                sumWx[part] = (sumWx[part] ?: 0f) + wx
+                countMap[part] = (countMap[part] ?: 0) + 1
+            }
+        }
+
+        fun cx(p: RigPartId, fb: Float): Float {
+            val c = countMap[p] ?: 0
+            return if (c > 0) (sumWx[p] ?: 0f) / c else fb
+        }
+        fun topY(p: RigPartId, fb: Float): Float = maxWy[p] ?: fb
+        fun botY(p: RigPartId, fb: Float): Float = minWy[p] ?: fb
+
+        val ss = space.style.shoulderScale
+        val lt = space.style.limbThickness
+        val pivots = HashMap<RigPartId, FloatArray>()
+
+        val pelvisX = cx(RigPartId.PELVIS, 0f)
+        val pelvisY = ((minWy[RigPartId.PELVIS] ?: 0.72f) + (maxWy[RigPartId.PELVIS] ?: 0.85f)) * 0.5f
+        pivots[RigPartId.PELVIS] = floatArrayOf(pelvisX, pelvisY, 0f)
+        pivots[RigPartId.TORSO] = floatArrayOf(cx(RigPartId.TORSO, 0f), botY(RigPartId.TORSO, 0.85f), 0f)
+        pivots[RigPartId.CHEST] = floatArrayOf(cx(RigPartId.CHEST, 0f), botY(RigPartId.CHEST, 1.05f), 0f)
+        pivots[RigPartId.ACCESSORY_BACK] = pivots[RigPartId.CHEST]!!
+        pivots[RigPartId.HEAD] = floatArrayOf(cx(RigPartId.HEAD, 0f), botY(RigPartId.HEAD, 1.32f), 0f)
+
+        // Proximal shoulder / elbow / wrist pivots aligned with arm axis
+        val shLX = if (armLCoords.isNotEmpty()) armLAxis[0] else (0.22f * ss)
+        val shLY = if (armLCoords.isNotEmpty()) armLAxis[1] else 1.28f
+        pivots[RigPartId.UPPER_ARM_L] = floatArrayOf(shLX, shLY, 0f)
+        pivots[RigPartId.FOREARM_L] = floatArrayOf(
+            minWx[RigPartId.FOREARM_L]?.let { (it + (maxWx[RigPartId.FOREARM_L] ?: it)) * 0.5f } ?: (shLX + armLAxis[2] * 0.24f),
+            topY(RigPartId.FOREARM_L, shLY + armLAxis[3] * 0.24f),
+            0f
+        )
+        pivots[RigPartId.HAND_L] = floatArrayOf(
+            cx(RigPartId.HAND_L, shLX + armLAxis[2] * 0.46f),
+            topY(RigPartId.HAND_L, shLY + armLAxis[3] * 0.46f),
+            0f
+        )
+
+        val shRX = if (armRCoords.isNotEmpty()) armRAxis[0] else (-0.22f * ss)
+        val shRY = if (armRCoords.isNotEmpty()) armRAxis[1] else 1.28f
+        pivots[RigPartId.UPPER_ARM_R] = floatArrayOf(shRX, shRY, 0f)
+        pivots[RigPartId.FOREARM_R] = floatArrayOf(
+            maxWx[RigPartId.FOREARM_R]?.let { ((minWx[RigPartId.FOREARM_R] ?: it) + it) * 0.5f } ?: (shRX + armRAxis[2] * 0.24f),
+            topY(RigPartId.FOREARM_R, shRY + armRAxis[3] * 0.24f),
+            0f
+        )
+        pivots[RigPartId.HAND_R] = floatArrayOf(
+            cx(RigPartId.HAND_R, shRX + armRAxis[2] * 0.46f),
+            topY(RigPartId.HAND_R, shRY + armRAxis[3] * 0.46f),
+            0f
+        )
+
+        pivots[RigPartId.THIGH_L] = floatArrayOf(cx(RigPartId.THIGH_L, 0.11f * lt), topY(RigPartId.THIGH_L, 0.78f), 0f)
+        pivots[RigPartId.SHIN_L] = floatArrayOf(cx(RigPartId.SHIN_L, 0.11f * lt), topY(RigPartId.SHIN_L, 0.42f), 0f)
+        pivots[RigPartId.FOOT_L] = floatArrayOf(cx(RigPartId.FOOT_L, 0.11f * lt), topY(RigPartId.FOOT_L, 0.10f), 0f)
+
+        pivots[RigPartId.THIGH_R] = floatArrayOf(cx(RigPartId.THIGH_R, -0.11f * lt), topY(RigPartId.THIGH_R, 0.78f), 0f)
+        pivots[RigPartId.SHIN_R] = floatArrayOf(cx(RigPartId.SHIN_R, -0.11f * lt), topY(RigPartId.SHIN_R, 0.42f), 0f)
+        pivots[RigPartId.FOOT_R] = floatArrayOf(cx(RigPartId.FOOT_R, -0.11f * lt), topY(RigPartId.FOOT_R, 0.10f), 0f)
+
+        // Arm outward angle relative to straight-down -Y vector
+        val detectedArmDeg = if (armLCoords.isNotEmpty() || armRCoords.isNotEmpty()) {
+            val degL = if (armLCoords.isNotEmpty()) atan2(max(0f, armLAxis[2]), max(0.05f, -armLAxis[3])) * 180f / PI.toFloat() else 0f
+            val degR = if (armRCoords.isNotEmpty()) atan2(max(0f, -armRAxis[2]), max(0.05f, -armRAxis[3])) * 180f / PI.toFloat() else 0f
+            val avg = when {
+                armLCoords.isNotEmpty() && armRCoords.isNotEmpty() -> (degL + degR) * 0.5f
+                armLCoords.isNotEmpty() -> degL
+                else -> degR
+            }
+            avg.coerceIn(0f, 88f)
+        } else 0f
+
+        return PhotoSegmentation(
+            partGrid = partGrid,
+            pivots = pivots,
+            armRestOutwardDeg = detectedArmDeg,
+            armLAxis = armLAxis,
+            armRAxis = armRAxis
+        )
     }
 
-    /**
-     * Converts the uploaded photo into a volumetric colored 3D voxel figurine split into
-     * articulated skeleton parts.
-     */
+    private data class Slice2D(
+        val cx: Float,
+        val cy: Float,
+        val cz: Float,
+        val rx: Float,
+        val rz: Float,
+        val pxMinX: Int,
+        val pxMaxX: Int,
+        val pxY: Int
+    )
+
+    private fun buildVolumetricLoftedRig(
+        analysis: AnalyzedImage,
+        space: PhotoSpace,
+        seg: PhotoSegmentation,
+        radialSegs: Int,
+        rowStep: Int,
+        smoothShading: Boolean
+    ): Map<RigPartId, MeshData> {
+        val builders = mutableMapOf<RigPartId, MeshBuilder>()
+        fun builderFor(id: RigPartId): MeshBuilder = builders.getOrPut(id) { MeshBuilder() }
+
+        val verticalParts = listOf(
+            RigPartId.HEAD,
+            RigPartId.CHEST,
+            RigPartId.TORSO,
+            RigPartId.PELVIS,
+            RigPartId.THIGH_L,
+            RigPartId.SHIN_L,
+            RigPartId.FOOT_L,
+            RigPartId.THIGH_R,
+            RigPartId.SHIN_R,
+            RigPartId.FOOT_R
+        )
+
+        for (part in verticalParts) {
+            val pivot = seg.pivots[part] ?: floatArrayOf(0f, 0f, 0f)
+            loftVerticalPart(
+                part = part,
+                pivot = pivot,
+                analysis = analysis,
+                space = space,
+                seg = seg,
+                radialSegs = radialSegs,
+                rowStep = rowStep,
+                smoothShading = smoothShading,
+                mb = builderFor(part)
+            )
+        }
+
+        val leftArms = listOf(RigPartId.UPPER_ARM_L, RigPartId.FOREARM_L, RigPartId.HAND_L)
+        val rightArms = listOf(RigPartId.UPPER_ARM_R, RigPartId.FOREARM_R, RigPartId.HAND_R)
+
+        for (part in leftArms) {
+            loftOrientedLimbPart(
+                part = part,
+                pivot = seg.pivots[part] ?: floatArrayOf(0f, 0f, 0f),
+                axis = seg.armLAxis,
+                analysis = analysis,
+                space = space,
+                seg = seg,
+                radialSegs = radialSegs,
+                sliceStep = rowStep,
+                smoothShading = smoothShading,
+                mb = builderFor(part)
+            )
+        }
+        for (part in rightArms) {
+            loftOrientedLimbPart(
+                part = part,
+                pivot = seg.pivots[part] ?: floatArrayOf(0f, 0f, 0f),
+                axis = seg.armRAxis,
+                analysis = analysis,
+                space = space,
+                seg = seg,
+                radialSegs = radialSegs,
+                sliceStep = rowStep,
+                smoothShading = smoothShading,
+                mb = builderFor(part)
+            )
+        }
+
+        val built = builders.mapValues { it.value.build() }.filterValues { it.vertexCount > 0 }
+        return if (built.isEmpty()) buildPhotoMeshUnified(analysis, space, seg) else built
+    }
+
+    private fun loftVerticalPart(
+        part: RigPartId,
+        pivot: FloatArray,
+        analysis: AnalyzedImage,
+        space: PhotoSpace,
+        seg: PhotoSegmentation,
+        radialSegs: Int,
+        rowStep: Int,
+        smoothShading: Boolean,
+        mb: MeshBuilder
+    ) {
+        val w = analysis.width
+        val mask = analysis.foregroundMask
+        val depthScale = space.worldDepthScale()
+
+        val rawSlices = ArrayList<Slice2D>()
+        var y = space.minY
+        while (y <= space.maxY) {
+            var xMin = w
+            var xMax = -1
+            for (x in space.minX..space.maxX) {
+                val idx = y * w + x
+                if (mask[idx] && seg.partGrid[idx] == part) {
+                    if (x < xMin) xMin = x
+                    if (x > xMax) xMax = x
+                }
+            }
+            if (xMax >= xMin) {
+                val wx0 = space.worldX(xMin, y)
+                val wx1 = space.worldX(xMax, y)
+                val cx = (wx0 + wx1) * 0.5f
+                val wy = space.worldY(y)
+                val rx = max(0.016f, (wx1 - wx0) * 0.5f)
+                val (depthRatio, zOffset) = when (part) {
+                    RigPartId.HEAD -> 1.06f to rx * 0.06f
+                    RigPartId.CHEST -> 0.62f to rx * 0.04f
+                    RigPartId.TORSO, RigPartId.PELVIS -> 0.68f to 0f
+                    RigPartId.THIGH_L, RigPartId.THIGH_R -> 0.96f to 0f
+                    RigPartId.SHIN_L, RigPartId.SHIN_R -> 0.95f to -rx * 0.04f
+                    RigPartId.FOOT_L, RigPartId.FOOT_R -> 1.45f to rx * 0.45f
+                    else -> 0.90f to 0f
+                }
+                val rz = max(0.016f, rx * depthRatio * depthScale)
+                rawSlices.add(Slice2D(cx, wy, zOffset, rx, rz, xMin, xMax, y))
+            }
+            y += rowStep
+        }
+        if (rawSlices.isEmpty()) return
+
+        // Ensure bottom-most row is captured if step skipped it
+        if (rawSlices.size == 1) {
+            val s = rawSlices[0]
+            rawSlices.add(s.copy(cy = s.cy - space.scale * 1.5f, rx = s.rx * 0.85f, rz = s.rz * 0.85f))
+        }
+
+        // Smooth rx/rz/cx across 3-slice window to eliminate 1px stair-stepping
+        val slices = List(rawSlices.size) { i ->
+            val prev = rawSlices[max(0, i - 1)]
+            val cur = rawSlices[i]
+            val next = rawSlices[min(rawSlices.lastIndex, i + 1)]
+            cur.copy(
+                cx = (prev.cx + cur.cx * 2f + next.cx) * 0.25f,
+                rx = (prev.rx + cur.rx * 2f + next.rx) * 0.25f,
+                rz = (prev.rz + cur.rz * 2f + next.rz) * 0.25f
+            )
+        }
+
+        // Add subtle joint overlap + hemispherical end caps so bending joints never show holes
+        val overlap = when (part) {
+            RigPartId.HEAD, RigPartId.FOOT_L, RigPartId.FOOT_R -> 0.010f
+            else -> 0.022f
+        }
+        val top = slices.first()
+        val bot = slices.last()
+        val capped = ArrayList<Slice2D>(slices.size + 4)
+        capped.add(top.copy(cy = top.cy + overlap, rx = top.rx * 0.42f, rz = top.rz * 0.42f))
+        capped.add(top.copy(cy = top.cy + overlap * 0.45f, rx = top.rx * 0.82f, rz = top.rz * 0.82f))
+        capped.addAll(slices)
+        capped.add(bot.copy(cy = bot.cy - overlap * 0.45f, rx = bot.rx * 0.82f, rz = bot.rz * 0.82f))
+        capped.add(bot.copy(cy = bot.cy - overlap, rx = bot.rx * 0.42f, rz = bot.rz * 0.42f))
+
+        emitLoftedRings(
+            slices = capped,
+            pivot = pivot,
+            part = part,
+            analysis = analysis,
+            radialSegs = radialSegs,
+            smoothShading = smoothShading,
+            mb = mb
+        )
+    }
+
+    private fun loftOrientedLimbPart(
+        part: RigPartId,
+        pivot: FloatArray,
+        axis: FloatArray, // [sx, sy, ux, uy]
+        analysis: AnalyzedImage,
+        space: PhotoSpace,
+        seg: PhotoSegmentation,
+        radialSegs: Int,
+        sliceStep: Int,
+        smoothShading: Boolean,
+        mb: MeshBuilder
+    ) {
+        val w = analysis.width
+        val mask = analysis.foregroundMask
+        val sx = axis[0]; val sy = axis[1]
+        val ux = axis[2]; val uy = axis[3]
+        // Perpendicular unit vector pointing rightward relative to arm vector
+        val px = -uy; val py = ux
+
+        data class Pt(val s: Float, val d: Float, val pixX: Int, val pixY: Int)
+        val pts = ArrayList<Pt>()
+        for (y in space.minY..space.maxY) {
+            for (x in space.minX..space.maxX) {
+                val idx = y * w + x
+                if (mask[idx] && seg.partGrid[idx] == part) {
+                    val wx = space.worldX(x, y)
+                    val wy = space.worldY(y)
+                    val dx = wx - sx
+                    val dy = wy - sy
+                    pts.add(Pt(dx * ux + dy * uy, dx * px + dy * py, x, y))
+                }
+            }
+        }
+        if (pts.size < 3) return
+
+        var minS = Float.MAX_VALUE; var maxS = -Float.MAX_VALUE
+        pts.forEach { if (it.s < minS) minS = it.s; if (it.s > maxS) maxS = it.s }
+        val spanS = max(0.03f, maxS - minS)
+        val numBins = max(4, (spanS / (space.scale * sliceStep * 1.15f)).toInt().coerceIn(4, 24))
+
+        data class LimbSlice(val s: Float, val dMid: Float, val r: Float, val pixX: Int, val pixY: Int)
+        val raw = ArrayList<LimbSlice>()
+        for (b in 0 until numBins) {
+            val s0 = minS + spanS * b / numBins
+            val s1 = minS + spanS * (b + 1) / numBins
+            var dMin = Float.MAX_VALUE; var dMax = -Float.MAX_VALUE
+            var sumX = 0; var sumY = 0; var cnt = 0
+            for (p in pts) {
+                if (p.s >= s0 && p.s <= s1 + 1e-4f) {
+                    if (p.d < dMin) dMin = p.d
+                    if (p.d > dMax) dMax = p.d
+                    sumX += p.pixX; sumY += p.pixY; cnt++
+                }
+            }
+            if (cnt > 0) {
+                val r = max(0.016f, (dMax - dMin) * 0.5f)
+                raw.add(LimbSlice((s0 + s1) * 0.5f, (dMin + dMax) * 0.5f, r, sumX / cnt, sumY / cnt))
+            }
+        }
+        if (raw.isEmpty()) return
+        if (raw.size == 1) {
+            val only = raw[0]
+            raw.add(only.copy(s = only.s + 0.02f, r = only.r * 0.85f))
+        }
+
+        val depthScale = space.worldDepthScale()
+        val smoothed = List(raw.size) { i ->
+            val p = raw[max(0, i - 1)]
+            val c = raw[i]
+            val n = raw[min(raw.lastIndex, i + 1)]
+            c.copy(
+                dMid = (p.dMid + c.dMid * 2f + n.dMid) * 0.25f,
+                r = (p.r + c.r * 2f + n.r) * 0.25f
+            )
+        }
+
+        val overlap = 0.024f
+        val first = smoothed.first()
+        val last = smoothed.last()
+        val ext = ArrayList<LimbSlice>(smoothed.size + 4).apply {
+            add(first.copy(s = first.s - overlap, r = first.r * 0.40f))
+            add(first.copy(s = first.s - overlap * 0.4f, r = first.r * 0.82f))
+            addAll(smoothed)
+            add(last.copy(s = last.s + overlap * 0.4f, r = last.r * 0.82f))
+            add(last.copy(s = last.s + overlap, r = last.r * 0.40f))
+        }
+
+        // Build ring vertices for each limb slice
+        val ringCount = ext.size
+        val ringPosX = Array(ringCount) { FloatArray(radialSegs) }
+        val ringPosY = Array(ringCount) { FloatArray(radialSegs) }
+        val ringPosZ = Array(ringCount) { FloatArray(radialSegs) }
+        val ringNormX = Array(ringCount) { FloatArray(radialSegs) }
+        val ringNormY = Array(ringCount) { FloatArray(radialSegs) }
+        val ringNormZ = Array(ringCount) { FloatArray(radialSegs) }
+        val ringCol = Array(ringCount) { IntArray(radialSegs) }
+
+        val armZScale = if (part == RigPartId.HAND_L || part == RigPartId.HAND_R) 0.72f else 0.96f
+        for (si in 0 until ringCount) {
+            val sl = ext[si]
+            val cx = sx + ux * sl.s + px * sl.dMid - pivot[0]
+            val cy = sy + uy * sl.s + py * sl.dMid - pivot[1]
+            val cz = -pivot[2]
+            val rX = sl.r
+            val rZ = max(0.015f, sl.r * armZScale * depthScale)
+
+            for (ri in 0 until radialSegs) {
+                val theta = (2.0 * PI * ri / radialSegs).toFloat()
+                val ct = cos(theta)
+                val st = sin(theta)
+
+                val vx = cx + px * (ct * rX)
+                val vy = cy + py * (ct * rX)
+                val vz = cz + st * rZ
+                ringPosX[si][ri] = vx
+                ringPosY[si][ri] = vy
+                ringPosZ[si][ri] = vz
+
+                val nx = px * ct
+                val ny = py * ct
+                val nz = st
+                val nLen = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-5f)
+                ringNormX[si][ri] = nx / nLen
+                ringNormY[si][ri] = ny / nLen
+                ringNormZ[si][ri] = nz / nLen
+
+                // Sample pixel around arm cross-section
+                val sampleWx = sx + ux * sl.s + px * (sl.dMid + ct * rX * 0.82f)
+                val sampleWy = sy + uy * sl.s + py * (sl.dMid + ct * rX * 0.82f)
+                val pixColor = sampleNearestMaskColor(sampleWx, sampleWy, sl.pixX, sl.pixY, analysis, space)
+                ringCol[si][ri] = if (st >= -0.10f) {
+                    pixColor
+                } else {
+                    darken(pixColor, 0.86f)
+                }
+            }
+        }
+
+        connectLoftedRings(
+            ringCount = ringCount,
+            radialSegs = radialSegs,
+            ringPosX = ringPosX,
+            ringPosY = ringPosY,
+            ringPosZ = ringPosZ,
+            ringNormX = ringNormX,
+            ringNormY = ringNormY,
+            ringNormZ = ringNormZ,
+            ringCol = ringCol,
+            flipWinding = true, // s advances downward-outward, opposite Y-downward vertical order
+            smoothShading = smoothShading,
+            mb = mb
+        )
+    }
+
+    private fun emitLoftedRings(
+        slices: List<Slice2D>,
+        pivot: FloatArray,
+        part: RigPartId,
+        analysis: AnalyzedImage,
+        radialSegs: Int,
+        smoothShading: Boolean,
+        mb: MeshBuilder
+    ) {
+        val ringCount = slices.size
+        val ringPosX = Array(ringCount) { FloatArray(radialSegs) }
+        val ringPosY = Array(ringCount) { FloatArray(radialSegs) }
+        val ringPosZ = Array(ringCount) { FloatArray(radialSegs) }
+        val ringNormX = Array(ringCount) { FloatArray(radialSegs) }
+        val ringNormY = Array(ringCount) { FloatArray(radialSegs) }
+        val ringNormZ = Array(ringCount) { FloatArray(radialSegs) }
+        val ringCol = Array(ringCount) { IntArray(radialSegs) }
+
+        val w = analysis.width
+        val pixels = analysis.pixels
+        val mask = analysis.foregroundMask
+
+        for (si in 0 until ringCount) {
+            val sl = slices[si]
+            val prev = slices[max(0, si - 1)]
+            val next = slices[min(ringCount - 1, si + 1)]
+            val dySpan = max(1e-4f, prev.cy - next.cy)
+            val slopeX = (next.rx - prev.rx) / dySpan
+            val slopeZ = (next.rz - prev.rz) / dySpan
+
+            val cx = sl.cx - pivot[0]
+            val cy = sl.cy - pivot[1]
+            val cz = sl.cz - pivot[2]
+            val spanPx = max(0, sl.pxMaxX - sl.pxMinX)
+
+            for (ri in 0 until radialSegs) {
+                val theta = (2.0 * PI * ri / radialSegs).toFloat()
+                val ct = cos(theta)
+                val st = sin(theta)
+
+                ringPosX[si][ri] = cx + ct * sl.rx
+                ringPosY[si][ri] = cy
+                ringPosZ[si][ri] = cz + st * sl.rz
+
+                val nx = ct / sl.rx
+                val nz = st / sl.rz
+                val ny = ct * ct * (slopeX / sl.rx) + st * st * (slopeZ / sl.rz)
+                val nLen = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-5f)
+                ringNormX[si][ri] = nx / nLen
+                ringNormY[si][ri] = ny / nLen
+                ringNormZ[si][ri] = nz / nLen
+
+                // Inset sampling slightly from silhouette edge (0.06..0.94) so halo pixels aren't picked
+                val u = (0.5f + ct * 0.44f).coerceIn(0.05f, 0.95f)
+                val px = (sl.pxMinX + u * spanPx).toInt().coerceIn(0, w - 1)
+                val py = sl.pxY.coerceIn(0, analysis.height - 1)
+                val idx = py * w + px
+                val rawCol = if (mask[idx]) pixels[idx] else sampleRowMaskedColor(py, px, sl.pxMinX, sl.pxMaxX, analysis)
+
+                ringCol[si][ri] = if (st >= -0.08f) {
+                    rawCol
+                } else {
+                    backFaceColor(rawCol, part, analysis)
+                }
+            }
+        }
+
+        connectLoftedRings(
+            ringCount = ringCount,
+            radialSegs = radialSegs,
+            ringPosX = ringPosX,
+            ringPosY = ringPosY,
+            ringPosZ = ringPosZ,
+            ringNormX = ringNormX,
+            ringNormY = ringNormY,
+            ringNormZ = ringNormZ,
+            ringCol = ringCol,
+            flipWinding = true,
+            smoothShading = smoothShading,
+            mb = mb
+        )
+    }
+
+    private fun connectLoftedRings(
+        ringCount: Int,
+        radialSegs: Int,
+        ringPosX: Array<FloatArray>,
+        ringPosY: Array<FloatArray>,
+        ringPosZ: Array<FloatArray>,
+        ringNormX: Array<FloatArray>,
+        ringNormY: Array<FloatArray>,
+        ringNormZ: Array<FloatArray>,
+        ringCol: Array<IntArray>,
+        flipWinding: Boolean,
+        smoothShading: Boolean,
+        mb: MeshBuilder
+    ) {
+        fun emitTri(
+            s0: Int, r0: Int,
+            s1: Int, r1: Int,
+            s2: Int, r2: Int
+        ) {
+            val aS = s0; val aR = r0
+            val bS = if (flipWinding) s2 else s1; val bR = if (flipWinding) r2 else r1
+            val cS = if (flipWinding) s1 else s2; val cR = if (flipWinding) r1 else r2
+
+            if (smoothShading) {
+                mb.addSmoothColoredTri(
+                    ringPosX[aS][aR], ringPosY[aS][aR], ringPosZ[aS][aR],
+                    ringNormX[aS][aR], ringNormY[aS][aR], ringNormZ[aS][aR],
+                    ringCol[aS][aR],
+                    ringPosX[bS][bR], ringPosY[bS][bR], ringPosZ[bS][bR],
+                    ringNormX[bS][bR], ringNormY[bS][bR], ringNormZ[bS][bR],
+                    ringCol[bS][bR],
+                    ringPosX[cS][cR], ringPosY[cS][cR], ringPosZ[cS][cR],
+                    ringNormX[cS][cR], ringNormY[cS][cR], ringNormZ[cS][cR],
+                    ringCol[cS][cR]
+                )
+            } else {
+                mb.addColoredTri(
+                    ringPosX[aS][aR], ringPosY[aS][aR], ringPosZ[aS][aR],
+                    ringPosX[bS][bR], ringPosY[bS][bR], ringPosZ[bS][bR],
+                    ringPosX[cS][cR], ringPosY[cS][cR], ringPosZ[cS][cR],
+                    ringCol[aS][aR], ringCol[bS][bR], ringCol[cS][cR]
+                )
+            }
+        }
+
+        // Top dome cap fan closing ring 0
+        var topCx = 0f; var topCy = 0f; var topCz = 0f
+        for (ri in 0 until radialSegs) {
+            topCx += ringPosX[0][ri]; topCy += ringPosY[0][ri]; topCz += ringPosZ[0][ri]
+        }
+        topCx /= radialSegs; topCy /= radialSegs; topCz /= radialSegs
+        val topNy = if (flipWinding) -1f else 1f
+        for (ri in 0 until radialSegs) {
+            val rNext = (ri + 1) % radialSegs
+            val cAvg = ringCol[0][ri]
+            if (flipWinding) {
+                mb.addSmoothColoredTri(
+                    topCx, topCy, topCz, 0f, topNy, 0f, cAvg,
+                    ringPosX[0][ri], ringPosY[0][ri], ringPosZ[0][ri], ringNormX[0][ri], ringNormY[0][ri], ringNormZ[0][ri], ringCol[0][ri],
+                    ringPosX[0][rNext], ringPosY[0][rNext], ringPosZ[0][rNext], ringNormX[0][rNext], ringNormY[0][rNext], ringNormZ[0][rNext], ringCol[0][rNext]
+                )
+            } else {
+                mb.addSmoothColoredTri(
+                    topCx, topCy, topCz, 0f, topNy, 0f, cAvg,
+                    ringPosX[0][rNext], ringPosY[0][rNext], ringPosZ[0][rNext], ringNormX[0][rNext], ringNormY[0][rNext], ringNormZ[0][rNext], ringCol[0][rNext],
+                    ringPosX[0][ri], ringPosY[0][ri], ringPosZ[0][ri], ringNormX[0][ri], ringNormY[0][ri], ringNormZ[0][ri], ringCol[0][ri]
+                )
+            }
+        }
+
+        // Side lofted quads split into 2 triangles
+        for (si in 0 until ringCount - 1) {
+            for (ri in 0 until radialSegs) {
+                val rNext = (ri + 1) % radialSegs
+                emitTri(si, ri, si + 1, ri, si + 1, rNext)
+                emitTri(si, ri, si + 1, rNext, si, rNext)
+            }
+        }
+
+        // Bottom dome cap fan closing last ring
+        val last = ringCount - 1
+        var botCx = 0f; var botCy = 0f; var botCz = 0f
+        for (ri in 0 until radialSegs) {
+            botCx += ringPosX[last][ri]; botCy += ringPosY[last][ri]; botCz += ringPosZ[last][ri]
+        }
+        botCx /= radialSegs; botCy /= radialSegs; botCz /= radialSegs
+        val botNy = -topNy
+        for (ri in 0 until radialSegs) {
+            val rNext = (ri + 1) % radialSegs
+            val cAvg = ringCol[last][ri]
+            if (flipWinding) {
+                mb.addSmoothColoredTri(
+                    botCx, botCy, botCz, 0f, botNy, 0f, cAvg,
+                    ringPosX[last][rNext], ringPosY[last][rNext], ringPosZ[last][rNext], ringNormX[last][rNext], ringNormY[last][rNext], ringNormZ[last][rNext], ringCol[last][rNext],
+                    ringPosX[last][ri], ringPosY[last][ri], ringPosZ[last][ri], ringNormX[last][ri], ringNormY[last][ri], ringNormZ[last][ri], ringCol[last][ri]
+                )
+            } else {
+                mb.addSmoothColoredTri(
+                    botCx, botCy, botCz, 0f, botNy, 0f, cAvg,
+                    ringPosX[last][ri], ringPosY[last][ri], ringPosZ[last][ri], ringNormX[last][ri], ringNormY[last][ri], ringNormZ[last][ri], ringCol[last][ri],
+                    ringPosX[last][rNext], ringPosY[last][rNext], ringPosZ[last][rNext], ringNormX[last][rNext], ringNormY[last][rNext], ringNormZ[last][rNext], ringCol[last][rNext]
+                )
+            }
+        }
+    }
+
+    private fun sampleRowMaskedColor(y: Int, nearX: Int, minX: Int, maxX: Int, analysis: AnalyzedImage): Int {
+        val w = analysis.width
+        val mask = analysis.foregroundMask
+        for (d in 0..8) {
+            val x1 = (nearX + d).coerceIn(minX, maxX)
+            if (mask[y * w + x1]) return analysis.pixels[y * w + x1]
+            val x2 = (nearX - d).coerceIn(minX, maxX)
+            if (mask[y * w + x2]) return analysis.pixels[y * w + x2]
+        }
+        return analysis.palette.torsoPrimary
+    }
+
+    private fun sampleNearestMaskColor(
+        wx: Float,
+        wy: Float,
+        fbX: Int,
+        fbY: Int,
+        analysis: AnalyzedImage,
+        space: PhotoSpace
+    ): Int {
+        val w = analysis.width
+        val h = analysis.height
+        val py = (space.maxY - wy / space.scale).toInt().coerceIn(0, h - 1)
+        val v = space.vNorm(py)
+        val widthMult = when {
+            v < 0.24f -> space.style.headScale * 0.96f
+            v < 0.54f -> space.style.shoulderScale * 0.96f
+            else -> space.style.limbThickness * 0.96f
+        }.coerceAtLeast(0.4f)
+        val px = (space.centerX + wx / (space.scale * widthMult)).toInt().coerceIn(0, w - 1)
+        if (analysis.foregroundMask[py * w + px]) return analysis.pixels[py * w + px]
+        if (analysis.foregroundMask[fbY * w + fbX]) return analysis.pixels[fbY * w + fbX]
+        return analysis.palette.armColor
+    }
+
+    private fun backFaceColor(color: Int, part: RigPartId, analysis: AnalyzedImage): Int {
+        val base = when (part) {
+            RigPartId.HEAD -> analysis.palette.headPrimary
+            RigPartId.CHEST, RigPartId.TORSO -> analysis.palette.torsoPrimary
+            RigPartId.PELVIS, RigPartId.THIGH_L, RigPartId.THIGH_R, RigPartId.SHIN_L, RigPartId.SHIN_R -> analysis.palette.legColor
+            else -> color
+        }
+        val r = (color ushr 16) and 0xFF
+        val g = (color ushr 8) and 0xFF
+        val b = color and 0xFF
+        val br = (base ushr 16) and 0xFF
+        val bg = (base ushr 8) and 0xFF
+        val bb = base and 0xFF
+        val diff = abs(r - br) + abs(g - bg) + abs(b - bb)
+
+        val adjusted = if ((part == RigPartId.HEAD || part == RigPartId.CHEST) && diff > 85) {
+            lerpRgb(color, base, 0.86f)
+        } else {
+            color
+        }
+        return darken(adjusted, 0.86f)
+    }
+
     private fun buildPhotoVoxelRig(
         analysis: AnalyzedImage,
-        style: BodyStyle,
-        depthScale: Float
+        space: PhotoSpace,
+        seg: PhotoSegmentation
     ): Map<RigPartId, MeshData> {
         val w = analysis.width
-        val h = analysis.height
         val mask = analysis.foregroundMask
         val depth = analysis.depthMap
         val pixels = analysis.pixels
-        val space = createPhotoSpace(analysis, style, depthScale)
-        val spanXWorld = space.spanX * space.scale
 
         val builders = mutableMapOf<RigPartId, MeshBuilder>()
         fun builderFor(part: RigPartId): MeshBuilder = builders.getOrPut(part) { MeshBuilder() }
 
-        val step = 2
-        val voxelW = space.scale * step * 1.04f
-        val voxelH = space.scale * step * 1.04f
+        val step = 3
+        val voxelSize = space.scale * step * 1.05f
+        val depthScale = space.worldDepthScale()
 
-        val yStart = max(0, space.minY.toInt())
-        val yEnd = min(h - 1, space.maxY.toInt())
-        val xStart = max(0, space.minX.toInt())
-        val xEnd = min(w - 1, space.maxX.toInt())
-
-        var y = yStart
-        while (y <= yEnd) {
-            var x = xStart
-            while (x <= xEnd) {
+        var y = space.minY
+        while (y <= space.maxY) {
+            var x = space.minX
+            while (x <= space.maxX) {
                 val idx = y * w + x
                 if (mask[idx]) {
                     val wx = space.worldX(x, y)
                     val wy = space.worldY(y)
-                    val wzThick = (space.worldZ(depth[idx]) * 2f).coerceAtLeast(voxelW * 1.2f)
-                    val vNorm = space.vNorm(y)
-                    val part = assignPartForCell(wx, vNorm, spanXWorld)
-                    val origin = jointOrigin(part, style)
+                    val halfZ = (depth[idx] * space.scale * depthScale).coerceAtLeast(voxelSize * 0.6f)
+                    val part = seg.partGrid[idx]
+                    val origin = seg.pivots[part] ?: floatArrayOf(0f, 0f, 0f)
+                    val mb = builderFor(part)
 
-                    builderFor(part).addBox(
-                        cx = wx - origin[0],
-                        cy = wy - origin[1],
-                        cz = 0f - origin[2],
-                        sx = voxelW,
-                        sy = voxelH,
-                        sz = wzThick,
-                        color = pixels[idx]
-                    )
+                    // Stack true cubic 3D voxels through Z depth for authentic voxel volume from 360 deg
+                    val layers = ((halfZ * 2f) / voxelSize).toInt().coerceIn(1, 5)
+                    for (lz in 0 until layers) {
+                        val frac = if (layers == 1) 0f else (lz.toFloat() / (layers - 1)) * 2f - 1f
+                        val cz = frac * max(0f, halfZ - voxelSize * 0.45f)
+                        val vCol = if (cz >= 0f) pixels[idx] else backFaceColor(pixels[idx], part, analysis)
+                        mb.addBox(
+                            cx = wx - origin[0],
+                            cy = wy - origin[1],
+                            cz = cz - origin[2],
+                            sx = voxelSize,
+                            sy = voxelSize,
+                            sz = voxelSize * 1.05f,
+                            color = vCol
+                        )
+                    }
                 }
                 x += step
             }
@@ -370,75 +1238,30 @@ object OnDevice3DGenerator {
         }
 
         val built = builders.mapValues { it.value.build() }.filterValues { it.vertexCount > 0 }
-        return if (built.isEmpty()) buildPhotoMeshUnified(analysis, style, depthScale) else built
+        return if (built.isEmpty()) buildPhotoMeshUnified(analysis, space, seg) else built
     }
 
     /**
-     * Full-body watertight 3D organic sculpture reconstructed directly from the uploaded photo
-     * (zero bone seams, animated seamlessly as a single volumetric 3D mesh).
+     * Seamless full-body lofted sculpture (single unified mesh without joint splits).
      */
     private fun buildPhotoMeshUnified(
         analysis: AnalyzedImage,
-        style: BodyStyle,
-        depthScale: Float
+        space: PhotoSpace,
+        seg: PhotoSegmentation
     ): Map<RigPartId, MeshData> {
-        val w = analysis.width
-        val h = analysis.height
-        val mask = analysis.foregroundMask
-        val depth = analysis.depthMap
-        val pixels = analysis.pixels
-        val space = createPhotoSpace(analysis, style, depthScale)
-
+        val rigParts = buildVolumetricLoftedRig(
+            analysis = analysis,
+            space = space,
+            seg = seg,
+            radialSegs = 16,
+            rowStep = 2,
+            smoothShading = true
+        )
         val mb = MeshBuilder()
-
-        for (y in 0 until h - 1) {
-            for (x in 0 until w - 1) {
-                val i00 = y * w + x
-                val i10 = y * w + (x + 1)
-                val i01 = (y + 1) * w + x
-                val i11 = (y + 1) * w + (x + 1)
-
-                val m00 = mask[i00]
-                val m10 = mask[i10]
-                val m01 = mask[i01]
-                val m11 = mask[i11]
-                if (!m00 && !m10 && !m01 && !m11) continue
-
-                val x0 = space.worldX(x, y); val x1 = space.worldX(x + 1, y)
-                val y0 = space.worldY(y); val y1 = space.worldY(y + 1)
-                val z00 = if (m00) space.worldZ(depth[i00]) else 0f
-                val z10 = if (m10) space.worldZ(depth[i10]) else 0f
-                val z01 = if (m01) space.worldZ(depth[i01]) else 0f
-                val z11 = if (m11) space.worldZ(depth[i11]) else 0f
-
-                val c00 = pixels[i00]
-                val c10 = pixels[i10]
-                val c01 = pixels[i01]
-                val c11 = pixels[i11]
-
-                if (m00 && m01 && m11) {
-                    mb.addColoredTri(x0, y0, z00, x0, y1, z01, x1, y1, z11, c00, c01, c11)
-                    mb.addColoredTri(x0, y0, -z00, x1, y1, -z11, x0, y1, -z01, darken(c00, 0.82f), darken(c11, 0.82f), darken(c01, 0.82f))
-                }
-                if (m00 && m11 && m10) {
-                    mb.addColoredTri(x0, y0, z00, x1, y1, z11, x1, y0, z10, c00, c11, c10)
-                    mb.addColoredTri(x0, y0, -z00, x1, y0, -z10, x1, y1, -z11, darken(c00, 0.82f), darken(c10, 0.82f), darken(c11, 0.82f))
-                }
-
-                // Watertight 4-direction boundary walls (X and Y silhouette edges)
-                if (m00 && m01 && !m10 && !m11) {
-                    mb.addColoredQuad(x0, y0, z00, x0, y0, -z00, x0, y1, -z01, x0, y1, z01, darken(c00, 0.90f))
-                } else if (!m00 && !m01 && m10 && m11) {
-                    mb.addColoredQuad(x1, y0, -z10, x1, y0, z10, x1, y1, z11, x1, y1, -z11, darken(c10, 0.90f))
-                }
-                if (m00 && m10 && !m01 && !m11) {
-                    mb.addColoredQuad(x0, y0, -z00, x0, y0, z00, x1, y0, z10, x1, y0, -z10, darken(c00, 0.90f))
-                } else if (!m00 && !m10 && m01 && m11) {
-                    mb.addColoredQuad(x0, y1, z01, x0, y1, -z01, x1, y1, -z11, x1, y1, z11, darken(c01, 0.90f))
-                }
-            }
+        rigParts.forEach { (partId, mesh) ->
+            val o = seg.pivots[partId] ?: floatArrayOf(0f, 0f, 0f)
+            mb.appendTransformed(mesh, o[0], o[1], o[2])
         }
-
         return mapOf(RigPartId.FULL_MESH_BODY to mb.build())
     }
 
@@ -446,6 +1269,15 @@ object OnDevice3DGenerator {
         val r = (((color ushr 16) and 0xFF) * factor).toInt().coerceIn(0, 255)
         val g = (((color ushr 8) and 0xFF) * factor).toInt().coerceIn(0, 255)
         val b = ((color and 0xFF) * factor).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    private fun lerpRgb(c0: Int, c1: Int, t: Float): Int {
+        val r0 = (c0 ushr 16) and 0xFF; val g0 = (c0 ushr 8) and 0xFF; val b0 = c0 and 0xFF
+        val r1 = (c1 ushr 16) and 0xFF; val g1 = (c1 ushr 8) and 0xFF; val b1 = c1 and 0xFF
+        val r = (r0 + (r1 - r0) * t).toInt().coerceIn(0, 255)
+        val g = (g0 + (g1 - g0) * t).toInt().coerceIn(0, 255)
+        val b = (b0 + (b1 - b0) * t).toInt().coerceIn(0, 255)
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 }
@@ -474,6 +1306,32 @@ class MeshBuilder {
         pushVertex(x3, y3, z3, nx, ny, nz, c3)
     }
 
+    fun addSmoothColoredTri(
+        x1: Float, y1: Float, z1: Float, nx1: Float, ny1: Float, nz1: Float, c1: Int,
+        x2: Float, y2: Float, z2: Float, nx2: Float, ny2: Float, nz2: Float, c2: Int,
+        x3: Float, y3: Float, z3: Float, nx3: Float, ny3: Float, nz3: Float, c3: Int
+    ) {
+        pushVertex(x1, y1, z1, nx1, ny1, nz1, c1)
+        pushVertex(x2, y2, z2, nx2, ny2, nz2, c2)
+        pushVertex(x3, y3, z3, nx3, ny3, nz3, c3)
+    }
+
+    fun appendTransformed(mesh: MeshData, ox: Float, oy: Float, oz: Float) {
+        val vCount = mesh.vertexCount
+        for (i in 0 until vCount) {
+            val base = i * 3
+            posList.add(mesh.positions[base] + ox)
+            posList.add(mesh.positions[base + 1] + oy)
+            posList.add(mesh.positions[base + 2] + oz)
+            normList.add(mesh.normals[base])
+            normList.add(mesh.normals[base + 1])
+            normList.add(mesh.normals[base + 2])
+            colList.add(mesh.colors[base])
+            colList.add(mesh.colors[base + 1])
+            colList.add(mesh.colors[base + 2])
+        }
+    }
+
     fun addColoredQuad(
         x1: Float, y1: Float, z1: Float,
         x2: Float, y2: Float, z2: Float,
@@ -490,102 +1348,12 @@ class MeshBuilder {
         val x0 = cx - hx; val x1 = cx + hx
         val y0 = cy - hy; val y1 = cy + hy
         val z0 = cz - hz; val z1 = cz + hz
-        // Front (+Z)
         addColoredQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, color)
-        // Back (-Z)
         addColoredQuad(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, color)
-        // Left (-X)
         addColoredQuad(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, color)
-        // Right (+X)
         addColoredQuad(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, color)
-        // Top (+Y)
         addColoredQuad(x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, color)
-        // Bottom (-Y)
         addColoredQuad(x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, color)
-    }
-
-    fun addSphere(cx: Float, cy: Float, cz: Float, r: Float, segs: Int, color: Int) {
-        val rings = max(4, segs / 2)
-        for (i in 0 until rings) {
-            val t0 = PI.toFloat() * i / rings
-            val t1 = PI.toFloat() * (i + 1) / rings
-            for (j in 0 until segs) {
-                val p0 = (2.0 * PI * j / segs).toFloat()
-                val p1 = (2.0 * PI * (j + 1) / segs).toFloat()
-
-                val x00 = cx + r * sin(t0) * cos(p0); val y00 = cy + r * cos(t0); val z00 = cz + r * sin(t0) * sin(p0)
-                val x10 = cx + r * sin(t0) * cos(p1); val y10 = cy + r * cos(t0); val z10 = cz + r * sin(t0) * sin(p1)
-                val x01 = cx + r * sin(t1) * cos(p0); val y01 = cy + r * cos(t1); val z01 = cz + r * sin(t1) * sin(p0)
-                val x11 = cx + r * sin(t1) * cos(p1); val y11 = cy + r * cos(t1); val z11 = cz + r * sin(t1) * sin(p1)
-
-                if (i != 0) {
-                    addColoredTri(x00, y00, z00, x10, y10, z10, x11, y11, z11, color, color, color)
-                }
-                if (i != rings - 1) {
-                    addColoredTri(x00, y00, z00, x11, y11, z11, x01, y01, z01, color, color, color)
-                }
-            }
-        }
-    }
-
-    fun addTaperedCapsule(
-        ax: Float, ay: Float, az: Float,
-        bx: Float, by: Float, bz: Float,
-        rA: Float, rB: Float,
-        segs: Int, rings: Int,
-        colA: Int, colB: Int
-    ) {
-        val dx = bx - ax; val dy = by - ay; val dz = bz - az
-        val len = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-5f)
-        val ux = dx / len; val uy = dy / len; val uz = dz / len
-
-        val tx = if (abs(uy) < 0.9f) 0f else 1f
-        val ty = if (abs(uy) < 0.9f) 1f else 0f
-        val tz = 0f
-        var vx = uy * tz - uz * ty; var vy = uz * tx - ux * tz; var vz = ux * ty - uy * tx
-        val vLen = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-5f)
-        vx /= vLen; vy /= vLen; vz /= vLen
-        val wx = uy * vz - uz * vy; val wy = uz * vx - ux * vz; val wz = ux * vy - uy * vx
-
-        for (i in 0 until rings) {
-            val f0 = i.toFloat() / rings
-            val f1 = (i + 1).toFloat() / rings
-            val r0 = rA + (rB - rA) * f0
-            val r1 = rA + (rB - rA) * f1
-            val c0 = lerpColor(colA, colB, f0)
-            val c1 = lerpColor(colA, colB, f1)
-
-            val cx0 = ax + dx * f0; val cy0 = ay + dy * f0; val cz0 = az + dz * f0
-            val cx1 = ax + dx * f1; val cy1 = ay + dy * f1; val cz1 = az + dz * f1
-
-            for (j in 0 until segs) {
-                val a0 = (2.0 * PI * j / segs).toFloat()
-                val a1 = (2.0 * PI * (j + 1) / segs).toFloat()
-                val ca0 = cos(a0); val sa0 = sin(a0)
-                val ca1 = cos(a1); val sa1 = sin(a1)
-
-                val p00x = cx0 + (vx * ca0 + wx * sa0) * r0
-                val p00y = cy0 + (vy * ca0 + wy * sa0) * r0
-                val p00z = cz0 + (vz * ca0 + wz * sa0) * r0
-
-                val p10x = cx0 + (vx * ca1 + wx * sa1) * r0
-                val p10y = cy0 + (vy * ca1 + wy * sa1) * r0
-                val p10z = cz0 + (vz * ca1 + wz * sa1) * r0
-
-                val p01x = cx1 + (vx * ca0 + wx * sa0) * r1
-                val p01y = cy1 + (vy * ca0 + wy * sa0) * r1
-                val p01z = cz1 + (vz * ca0 + wz * sa0) * r1
-
-                val p11x = cx1 + (vx * ca1 + wx * sa1) * r1
-                val p11y = cy1 + (vy * ca1 + wy * sa1) * r1
-                val p11z = cz1 + (vz * ca1 + wz * sa1) * r1
-
-                addColoredTri(p00x, p00y, p00z, p01x, p01y, p01z, p11x, p11y, p11z, c0, c1, c1)
-                addColoredTri(p00x, p00y, p00z, p11x, p11y, p11z, p10x, p10y, p10z, c0, c1, c0)
-            }
-        }
-        addSphere(ax, ay, az, rA * 0.98f, segs, colA)
-        addSphere(bx, by, bz, rB * 0.98f, segs, colB)
     }
 
     private fun pushVertex(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float, color: Int) {
@@ -594,15 +1362,6 @@ class MeshBuilder {
         colList.add(((color ushr 16) and 0xFF) / 255f)
         colList.add(((color ushr 8) and 0xFF) / 255f)
         colList.add((color and 0xFF) / 255f)
-    }
-
-    private fun lerpColor(c0: Int, c1: Int, t: Float): Int {
-        val r0 = (c0 ushr 16) and 0xFF; val g0 = (c0 ushr 8) and 0xFF; val b0 = c0 and 0xFF
-        val r1 = (c1 ushr 16) and 0xFF; val g1 = (c1 ushr 8) and 0xFF; val b1 = c1 and 0xFF
-        val r = (r0 + (r1 - r0) * t).toInt().coerceIn(0, 255)
-        val g = (g0 + (g1 - g0) * t).toInt().coerceIn(0, 255)
-        val b = (b0 + (b1 - b0) * t).toInt().coerceIn(0, 255)
-        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
     fun build(): MeshData {

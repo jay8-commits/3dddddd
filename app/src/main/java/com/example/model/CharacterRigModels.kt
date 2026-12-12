@@ -113,7 +113,9 @@ data class RiggedCharacter(
     val parts: Map<RigPartId, MeshData>,
     val palette: CharacterPalette,
     val bodyStyle: BodyStyle,
-    val generationMs: Long
+    val generationMs: Long,
+    val partPivots: Map<RigPartId, FloatArray> = emptyMap(),
+    val armRestOutwardDeg: Float = 0f
 ) {
     val totalVertices: Int
         get() = parts.values.sumOf { it.vertexCount }

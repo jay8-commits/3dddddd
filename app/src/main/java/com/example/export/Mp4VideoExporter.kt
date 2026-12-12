@@ -83,8 +83,8 @@ object Mp4VideoExporter {
         config: VideoExportConfig,
         onProgress: (Float, String) -> Unit
     ): ExportedVideoRecord = withContext(Dispatchers.Default) {
-        val width = (config.aspectPreset.width / 16) * 16
-        val height = (config.aspectPreset.height / 16) * 16
+        var width = (config.aspectPreset.width / 16) * 16
+        var height = (config.aspectPreset.height / 16) * 16
         val fps = config.fps.coerceIn(24, 60)
 
         val effectiveIds = if (sequenceIds.isNotEmpty()) sequenceIds else listOf(activeAnimId)
@@ -98,13 +98,6 @@ object Mp4VideoExporter {
         val safeChar = character.name.replace(Regex("[^A-Za-z0-9_-]"), "_").take(18).ifBlank { "char" }
         val outFile = File(exportsDir, "RigForge_${safeChar}_$stamp.mp4")
 
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, if (width >= 1024) 6_000_000 else 4_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }
-
         var encoder: MediaCodec? = null
         var inputSurface: Surface? = null
         var muxer: MediaMuxer? = null
@@ -117,7 +110,26 @@ object Mp4VideoExporter {
         try {
             onProgress(0.02f, "Initializing H.264 hardware encoder...")
             encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, if (width >= 1024) 5_000_000 else 3_200_000)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                }
+                encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (_: Exception) {
+                width = ((width * 0.65f).toInt() / 16).coerceAtLeast(30) * 16
+                height = ((height * 0.65f).toInt() / 16).coerceAtLeast(30) * 16
+                val fallbackFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, 2_400_000)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                }
+                encoder.reset()
+                encoder.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             inputSurface = encoder.createInputSurface()
             encoder.start()
 

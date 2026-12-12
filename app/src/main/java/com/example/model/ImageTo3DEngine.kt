@@ -16,12 +16,13 @@ data class ImageTo3DEngine(
     val description: String,
     val hfSpaceId: String? = null,
     val apiEndpointName: String? = null,
-    val guaranteedOffline: Boolean = false
+    val guaranteedOffline: Boolean = false,
+    val fallbackHfSpaces: List<String> = emptyList()
 )
 
 object OpenSource3DEngines {
     val all: List<ImageTo3DEngine> = listOf(
-        // --- ON-DEVICE INSTANT OPEN-SOURCE ENGINES (TRUE PHOTO-TO-3D, ZERO TEMPLATES) ---
+        // --- ON-DEVICE INSTANT OPEN-SOURCE ENGINES (TRUE VOLUMETRIC PHOTO-TO-3D, GUARANTEED OFFLINE) ---
         ImageTo3DEngine(
             id = "autorig_humanoid",
             name = "PhotoSculpt Rig 3D",
@@ -29,19 +30,19 @@ object OpenSource3DEngines {
             license = "MIT • On-Device",
             runtimeType = EngineRuntimeType.ON_DEVICE_INSTANT,
             speedLabel = "~0.14s",
-            badge = "PHOTO + FULL RIG",
-            description = "Reconstructs your exact uploaded photo into a volumetric 3D character mesh with full RGB detail and 17-joint rigging for all 36+ moves.",
+            badge = "VOLUMETRIC RIG",
+            description = "Lofts your photo into a smooth 360° volumetric 3D character with capped joints, full RGB photo detail, and 17-joint rigging for all 36+ moves.",
             guaranteedOffline = true
         ),
         ImageTo3DEngine(
             id = "depth_relief_3d",
             name = "PhotoMesh 3D HD",
-            provider = "Sobel-Bilateral Mesh",
+            provider = "Volumetric Sculpt",
             license = "Apache 2.0 • On-Device",
             runtimeType = EngineRuntimeType.ON_DEVICE_INSTANT,
-            speedLabel = "~0.16s",
-            badge = "SEAMLESS PHOTO 3D",
-            description = "Builds a watertight front/back 3D sculpture directly from your uploaded image pixels with smooth unified body motion.",
+            speedLabel = "~0.15s",
+            badge = "SEAMLESS 3D",
+            description = "Builds a seamless watertight 3D character sculpture directly from your uploaded photo with smooth continuous motion.",
             guaranteedOffline = true
         ),
         ImageTo3DEngine(
@@ -50,9 +51,9 @@ object OpenSource3DEngines {
             provider = "Spatial Quantizer",
             license = "MIT • On-Device",
             runtimeType = EngineRuntimeType.ON_DEVICE_INSTANT,
-            speedLabel = "~0.15s",
-            badge = "PHOTO VOXELS",
-            description = "Converts every pixel of your uploaded photo into a stacked 3D colored voxel figurine split into articulated moving limbs.",
+            speedLabel = "~0.16s",
+            badge = "3D VOXELS",
+            description = "Quantizes your uploaded photo into multi-layer 3D cubic voxels split into articulated moving limbs.",
             guaranteedOffline = true
         ),
         ImageTo3DEngine(
@@ -61,36 +62,24 @@ object OpenSource3DEngines {
             provider = "Planar Triangulator",
             license = "BSD-3 • On-Device",
             runtimeType = EngineRuntimeType.ON_DEVICE_INSTANT,
-            speedLabel = "~0.13s",
-            badge = "PHOTO LOW-POLY",
-            description = "Triangulates your uploaded photo into crisp faceted low-poly 3D game geometry with full skeletal animation.",
+            speedLabel = "~0.12s",
+            badge = "LOW-POLY 3D",
+            description = "Constructs crisp faceted low-poly 3D game geometry from your photo silhouette with full skeletal animation.",
             guaranteedOffline = true
         ),
 
-        // --- CLOUD OPEN-SOURCE IMAGE-TO-3D MODELS (HUGGING FACE GRADIO + PHOTO FALLBACK) ---
+        // --- CLOUD OPEN-SOURCE IMAGE-TO-3D MODELS (GRADIO v4/v5 SCHEMA-AUTO + AUTO-RIG + FALLBACK) ---
         ImageTo3DEngine(
             id = "triposr_hf",
             name = "TripoSR",
             provider = "Stability AI × VAST",
             license = "MIT • HF Space",
             runtimeType = EngineRuntimeType.CLOUD_OPEN_SOURCE,
-            speedLabel = "~3–6s",
+            speedLabel = "~4–12s",
             badge = "CLOUD FAST",
-            description = "Fast feed-forward 3D reconstruction from a single image via Stability AI's open-source TripoSR Gradio endpoint (falls back to PhotoSculpt 3D if busy).",
+            description = "Fast feed-forward 3D mesh reconstruction via Stability AI's TripoSR Gradio API with automatic skeletal rigging & local fallback.",
             hfSpaceId = "stabilityai/TripoSR",
             apiEndpointName = "run"
-        ),
-        ImageTo3DEngine(
-            id = "instantmesh_hf",
-            name = "InstantMesh",
-            provider = "TencentARC",
-            license = "Apache 2.0 • HF Space",
-            runtimeType = EngineRuntimeType.CLOUD_OPEN_SOURCE,
-            speedLabel = "~10–18s",
-            badge = "MULTI-VIEW",
-            description = "Sparse-view large reconstruction model producing clean textured OBJ/GLB meshes from single character photos.",
-            hfSpaceId = "TencentARC/InstantMesh",
-            apiEndpointName = "make3d"
         ),
         ImageTo3DEngine(
             id = "hunyuan3d_hf",
@@ -98,11 +87,12 @@ object OpenSource3DEngines {
             provider = "Tencent Open Source",
             license = "Open License • HF Space",
             runtimeType = EngineRuntimeType.CLOUD_OPEN_SOURCE,
-            speedLabel = "~12–22s",
+            speedLabel = "~15–30s",
             badge = "HIGH DETAIL",
-            description = "Next-gen open-source 3D diffusion + texture synthesis via Hugging Face Gradio API with automatic PhotoSculpt 3D fallback.",
+            description = "High-detail 3D diffusion + UV texture synthesis via Tencent Hunyuan3D-2/2.1 Gradio API with auto-rigging & fallback.",
             hfSpaceId = "tencent/Hunyuan3D-2",
-            apiEndpointName = "shape_generation"
+            apiEndpointName = "shape_generation",
+            fallbackHfSpaces = listOf("tencent/Hunyuan3D-2.1")
         ),
         ImageTo3DEngine(
             id = "trellis_hf",
@@ -110,11 +100,24 @@ object OpenSource3DEngines {
             provider = "Microsoft Research",
             license = "MIT • HF Space",
             runtimeType = EngineRuntimeType.CLOUD_OPEN_SOURCE,
-            speedLabel = "~14–25s",
+            speedLabel = "~15–30s",
             badge = "SLAT 3D",
-            description = "Structured 3D Latents model for high-fidelity 3D character assets from reference portraits.",
-            hfSpaceId = "microsoft/TRELLIS",
-            apiEndpointName = "image_to_3d"
+            description = "Structured 3D Latents model generating textured GLB meshes from character photos via TRELLIS Spaces.",
+            hfSpaceId = "trellis-community/TRELLIS",
+            apiEndpointName = "image_to_3d",
+            fallbackHfSpaces = listOf("microsoft/TRELLIS")
+        ),
+        ImageTo3DEngine(
+            id = "instantmesh_hf",
+            name = "InstantMesh",
+            provider = "TencentARC",
+            license = "Apache 2.0 • HF Space",
+            runtimeType = EngineRuntimeType.CLOUD_OPEN_SOURCE,
+            speedLabel = "~12–25s",
+            badge = "MULTI-VIEW",
+            description = "Sparse-view large reconstruction model producing clean textured OBJ/GLB meshes from single character photos.",
+            hfSpaceId = "TencentARC/InstantMesh",
+            apiEndpointName = "make3d"
         ),
         ImageTo3DEngine(
             id = "wonder3d_hf",
@@ -134,7 +137,7 @@ object OpenSource3DEngines {
             provider = "OpenAI Open Source",
             license = "MIT • HF Space",
             runtimeType = EngineRuntimeType.CLOUD_OPEN_SOURCE,
-            speedLabel = "~6–12s",
+            speedLabel = "~8–15s",
             badge = "IMPLICIT 3D",
             description = "OpenAI's open-source implicit 3D conditional diffusion model via Hugging Face Gradio inference.",
             hfSpaceId = "hysts/Shap-E",

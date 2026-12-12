@@ -345,91 +345,133 @@ class GlCharacterRenderer {
         val hipX = 0.115f * lt
         val shoulderX = 0.235f * ss
 
-        // Root / Pelvis at standing hip height ~0.76m
+        fun pivot(id: RigPartId): FloatArray = ch.partPivots[id] ?: when (id) {
+            RigPartId.PELVIS -> floatArrayOf(0f, 0.77f, 0f)
+            RigPartId.TORSO -> floatArrayOf(0f, 0.85f, 0f)
+            RigPartId.CHEST, RigPartId.ACCESSORY_BACK -> floatArrayOf(0f, 1.05f, 0f)
+            RigPartId.HEAD -> floatArrayOf(0f, 1.32f, 0f)
+            RigPartId.UPPER_ARM_L -> floatArrayOf(shoulderX, 1.26f, 0f)
+            RigPartId.FOREARM_L -> floatArrayOf(shoulderX, 1.01f, 0f)
+            RigPartId.HAND_L -> floatArrayOf(shoulderX, 0.77f, 0f)
+            RigPartId.UPPER_ARM_R -> floatArrayOf(-shoulderX, 1.26f, 0f)
+            RigPartId.FOREARM_R -> floatArrayOf(-shoulderX, 1.01f, 0f)
+            RigPartId.HAND_R -> floatArrayOf(-shoulderX, 0.77f, 0f)
+            RigPartId.THIGH_L -> floatArrayOf(hipX, 0.73f, 0f)
+            RigPartId.SHIN_L -> floatArrayOf(hipX, 0.39f, 0f)
+            RigPartId.FOOT_L -> floatArrayOf(hipX, 0.05f, 0f)
+            RigPartId.THIGH_R -> floatArrayOf(-hipX, 0.73f, 0f)
+            RigPartId.SHIN_R -> floatArrayOf(-hipX, 0.39f, 0f)
+            RigPartId.FOOT_R -> floatArrayOf(-hipX, 0.05f, 0f)
+            RigPartId.FULL_MESH_BODY -> floatArrayOf(0f, 0f, 0f)
+        }
+
+        val pPelvis = pivot(RigPartId.PELVIS)
+        val pTorso = pivot(RigPartId.TORSO)
+        val pChest = pivot(RigPartId.CHEST)
+        val pHead = pivot(RigPartId.HEAD)
+        val pArmL = pivot(RigPartId.UPPER_ARM_L)
+        val pForeL = pivot(RigPartId.FOREARM_L)
+        val pHandL = pivot(RigPartId.HAND_L)
+        val pArmR = pivot(RigPartId.UPPER_ARM_R)
+        val pForeR = pivot(RigPartId.FOREARM_R)
+        val pHandR = pivot(RigPartId.HAND_R)
+        val pThighL = pivot(RigPartId.THIGH_L)
+        val pShinL = pivot(RigPartId.SHIN_L)
+        val pFootL = pivot(RigPartId.FOOT_L)
+        val pThighR = pivot(RigPartId.THIGH_R)
+        val pShinR = pivot(RigPartId.SHIN_R)
+        val pFootR = pivot(RigPartId.FOOT_R)
+
+        // Neutralize wide A-pose / T-pose outward arm spread before applying animation Euler angles
+        val armRelaxDeg = (ch.armRestOutwardDeg - 10f).coerceIn(0f, 75f)
+
+        // Root / Pelvis
         val pelvisM = FloatArray(16)
         Matrix.setIdentityM(pelvisM, 0)
-        Matrix.translateM(pelvisM, 0, pose.pelvisOffsetX, 0.77f + pose.pelvisOffsetY, pose.pelvisOffsetZ)
+        Matrix.translateM(pelvisM, 0, pPelvis[0] + pose.pelvisOffsetX, pPelvis[1] + pose.pelvisOffsetY, pPelvis[2] + pose.pelvisOffsetZ)
         applyEuler(pelvisM, pose.pelvisRotX, pose.pelvisRotY, pose.pelvisRotZ)
         drawPart(RigPartId.PELVIS, pelvisM, wireframe)
 
         // Torso
         val torsoM = pelvisM.copyOf()
-        Matrix.translateM(torsoM, 0, 0f, 0.08f, 0f)
+        Matrix.translateM(torsoM, 0, pTorso[0] - pPelvis[0], pTorso[1] - pPelvis[1], pTorso[2] - pPelvis[2])
         applyEuler(torsoM, pose.spineRotX, pose.spineRotY, pose.spineRotZ)
         drawPart(RigPartId.TORSO, torsoM, wireframe)
 
         // Chest
         val chestM = torsoM.copyOf()
-        Matrix.translateM(chestM, 0, 0f, 0.20f, 0f)
+        Matrix.translateM(chestM, 0, pChest[0] - pTorso[0], pChest[1] - pTorso[1], pChest[2] - pTorso[2])
         applyEuler(chestM, pose.chestRotX, pose.chestRotY, pose.chestRotZ)
         drawPart(RigPartId.CHEST, chestM, wireframe)
         drawPart(RigPartId.ACCESSORY_BACK, chestM, wireframe)
 
         // Head
         val headM = chestM.copyOf()
-        Matrix.translateM(headM, 0, 0f, 0.27f, 0f)
+        Matrix.translateM(headM, 0, pHead[0] - pChest[0], pHead[1] - pChest[1], pHead[2] - pChest[2])
         applyEuler(headM, pose.headRotX, pose.headRotY, pose.headRotZ)
         drawPart(RigPartId.HEAD, headM, wireframe)
 
         // Left Arm (+X in character space)
         val armLM = chestM.copyOf()
-        Matrix.translateM(armLM, 0, shoulderX, 0.21f, 0f)
+        Matrix.translateM(armLM, 0, pArmL[0] - pChest[0], pArmL[1] - pChest[1], pArmL[2] - pChest[2])
         applyEuler(armLM, pose.armLRotX, pose.armLRotY, pose.armLRotZ)
+        if (armRelaxDeg > 0f) Matrix.rotateM(armLM, 0, -armRelaxDeg, 0f, 0f, 1f)
         drawPart(RigPartId.UPPER_ARM_L, armLM, wireframe)
 
         val forearmLM = armLM.copyOf()
-        Matrix.translateM(forearmLM, 0, 0f, -0.25f, 0f)
+        Matrix.translateM(forearmLM, 0, pForeL[0] - pArmL[0], pForeL[1] - pArmL[1], pForeL[2] - pArmL[2])
         applyEuler(forearmLM, pose.forearmLRotX, 0f, 0f)
         drawPart(RigPartId.FOREARM_L, forearmLM, wireframe)
 
         val handLM = forearmLM.copyOf()
-        Matrix.translateM(handLM, 0, 0f, -0.24f, 0f)
+        Matrix.translateM(handLM, 0, pHandL[0] - pForeL[0], pHandL[1] - pForeL[1], pHandL[2] - pForeL[2])
         drawPart(RigPartId.HAND_L, handLM, wireframe)
 
         // Right Arm (-X in character space)
         val armRM = chestM.copyOf()
-        Matrix.translateM(armRM, 0, -shoulderX, 0.21f, 0f)
+        Matrix.translateM(armRM, 0, pArmR[0] - pChest[0], pArmR[1] - pChest[1], pArmR[2] - pChest[2])
         applyEuler(armRM, pose.armRRotX, pose.armRRotY, pose.armRRotZ)
+        if (armRelaxDeg > 0f) Matrix.rotateM(armRM, 0, armRelaxDeg, 0f, 0f, 1f)
         drawPart(RigPartId.UPPER_ARM_R, armRM, wireframe)
 
         val forearmRM = armRM.copyOf()
-        Matrix.translateM(forearmRM, 0, 0f, -0.25f, 0f)
+        Matrix.translateM(forearmRM, 0, pForeR[0] - pArmR[0], pForeR[1] - pArmR[1], pForeR[2] - pArmR[2])
         applyEuler(forearmRM, pose.forearmRRotX, 0f, 0f)
         drawPart(RigPartId.FOREARM_R, forearmRM, wireframe)
 
         val handRM = forearmRM.copyOf()
-        Matrix.translateM(handRM, 0, 0f, -0.24f, 0f)
+        Matrix.translateM(handRM, 0, pHandR[0] - pForeR[0], pHandR[1] - pForeR[1], pHandR[2] - pForeR[2])
         drawPart(RigPartId.HAND_R, handRM, wireframe)
 
         // Left Leg (+X)
         val thighLM = pelvisM.copyOf()
-        Matrix.translateM(thighLM, 0, hipX, -0.04f, 0f)
+        Matrix.translateM(thighLM, 0, pThighL[0] - pPelvis[0], pThighL[1] - pPelvis[1], pThighL[2] - pPelvis[2])
         applyEuler(thighLM, pose.legLRotX, pose.legLRotY, pose.legLRotZ)
         drawPart(RigPartId.THIGH_L, thighLM, wireframe)
 
         val shinLM = thighLM.copyOf()
-        Matrix.translateM(shinLM, 0, 0f, -0.34f, 0f)
+        Matrix.translateM(shinLM, 0, pShinL[0] - pThighL[0], pShinL[1] - pThighL[1], pShinL[2] - pThighL[2])
         applyEuler(shinLM, pose.shinLRotX, 0f, 0f)
         drawPart(RigPartId.SHIN_L, shinLM, wireframe)
 
         val footLM = shinLM.copyOf()
-        Matrix.translateM(footLM, 0, 0f, -0.34f, 0f)
+        Matrix.translateM(footLM, 0, pFootL[0] - pShinL[0], pFootL[1] - pShinL[1], pFootL[2] - pShinL[2])
         applyEuler(footLM, pose.footLRotX, 0f, 0f)
         drawPart(RigPartId.FOOT_L, footLM, wireframe)
 
         // Right Leg (-X)
         val thighRM = pelvisM.copyOf()
-        Matrix.translateM(thighRM, 0, -hipX, -0.04f, 0f)
+        Matrix.translateM(thighRM, 0, pThighR[0] - pPelvis[0], pThighR[1] - pPelvis[1], pThighR[2] - pPelvis[2])
         applyEuler(thighRM, pose.legRRotX, pose.legRRotY, pose.legRRotZ)
         drawPart(RigPartId.THIGH_R, thighRM, wireframe)
 
         val shinRM = thighRM.copyOf()
-        Matrix.translateM(shinRM, 0, 0f, -0.34f, 0f)
+        Matrix.translateM(shinRM, 0, pShinR[0] - pThighR[0], pShinR[1] - pThighR[1], pShinR[2] - pThighR[2])
         applyEuler(shinRM, pose.shinRRotX, 0f, 0f)
         drawPart(RigPartId.SHIN_R, shinRM, wireframe)
 
         val footRM = shinRM.copyOf()
-        Matrix.translateM(footRM, 0, 0f, -0.34f, 0f)
+        Matrix.translateM(footRM, 0, pFootR[0] - pShinR[0], pFootR[1] - pShinR[1], pFootR[2] - pShinR[2])
         applyEuler(footRM, pose.footRRotX, 0f, 0f)
         drawPart(RigPartId.FOOT_R, footRM, wireframe)
     }

@@ -135,11 +135,195 @@ class ExampleUnitTest {
             )
             assertTrue("Engine $engineId wide vertices > 0", wideChar.totalVertices > 0)
             assertTrue("Engine $engineId slim vertices > 0", slimChar.totalVertices > 0)
+            fun maxAbsX(ch: RiggedCharacter): Float {
+                var m = 0f
+                ch.parts.values.forEach { mesh ->
+                    var i = 0
+                    while (i + 2 < mesh.positions.size) {
+                        val ax = kotlin.math.abs(mesh.positions[i])
+                        if (ax > m) m = ax
+                        i += 3
+                    }
+                }
+                return m
+            }
             assertTrue(
-                "Engine $engineId must generate different geometry for different silhouettes",
-                wideChar.totalVertices != slimChar.totalVertices
+                "Engine $engineId must generate wider geometry for wide silhouette",
+                maxAbsX(wideChar) > maxAbsX(slimChar) * 1.4f
             )
             assertTrue(MeshParsers.exportCharacterToGlb(wideChar).size > 120)
+        }
+    }
+
+    @Test
+    fun a_pose_humanoid_silhouette_detects_arms_legs_and_pivots() {
+        val w = 80
+        val h = 120
+        val pixels = IntArray(w * h) { 0xFF222428.toInt() }
+        val mask = BooleanArray(w * h)
+        val depth = FloatArray(w * h)
+
+        fun fillRect(x0: Int, x1: Int, y0: Int, y1: Int, z: Float = 5f) {
+            for (y in y0..y1) {
+                for (x in x0..x1) {
+                    if (x in 0 until w && y in 0 until h) {
+                        mask[y * w + x] = true
+                        depth[y * w + x] = z
+                    }
+                }
+            }
+        }
+
+        // Head (narrow neck around y=24)
+        fillRect(34, 46, 8, 22, 6f)
+        fillRect(37, 43, 23, 26, 3f)
+        // Torso
+        fillRect(30, 50, 27, 62, 8f)
+        // Separated A-pose arms angling outward left and right
+        for (y in 30..65) {
+            val offset = 12 + ((y - 30) * 18) / 35
+            fillRect(40 + offset, 44 + offset, y, y, 2.5f)
+            fillRect(40 - offset - 4, 40 - offset, y, y, 2.5f)
+        }
+        // Two separated legs
+        fillRect(31, 38, 63, 112, 4f)
+        fillRect(42, 49, 63, 112, 4f)
+
+        val analysis = com.example.engine.AnalyzedImage(
+            width = w,
+            height = h,
+            pixels = pixels,
+            foregroundMask = mask,
+            depthMap = depth,
+            palette = CharacterPalette(0xFF222428.toInt(), 0, 0xFFFF8822.toInt(), 0xFF222428.toInt(), 0, 0, 0, 0, 0, 0),
+            fgBoundingBox = floatArrayOf(6f / w, 8f / h, 74f / w, 112f / h),
+            depthUnitIsPixelRadius = true
+        )
+
+        val rigged = com.example.engine.OnDevice3DGenerator.generate(
+            engineId = "autorig_humanoid",
+            engineName = "PhotoSculpt Rig 3D",
+            characterName = "APoseHero",
+            analysis = analysis,
+            style = BodyStyle.HEROIC,
+            depthScale = 1.0f
+        )
+
+        assertTrue(rigged.isArticulatedRig)
+        assertTrue("Expected separated left arm", (rigged.parts[RigPartId.FOREARM_L]?.vertexCount ?: 0) > 0)
+        assertTrue("Expected separated right arm", (rigged.parts[RigPartId.FOREARM_R]?.vertexCount ?: 0) > 0)
+        assertTrue("Expected separated thighs", (rigged.parts[RigPartId.THIGH_L]?.vertexCount ?: 0) > 0)
+        assertTrue("Expected outward A-pose detection", rigged.armRestOutwardDeg > 12f)
+        assertTrue("Expected dynamic pivots populated", rigged.partPivots.containsKey(RigPartId.UPPER_ARM_L))
+        assertTrue(MeshParsers.exportCharacterToGlb(rigged).size > 500)
+    }
+
+    @Test
+    fun t_pose_horizontal_arms_and_cloud_autorig_work_cleanly() {
+        val w = 96
+        val h = 120
+        val pixels = IntArray(w * h) { 0xFF334455.toInt() }
+        val mask = BooleanArray(w * h)
+        val depth = FloatArray(w * h)
+
+        fun fillRect(x0: Int, x1: Int, y0: Int, y1: Int, z: Float = 5f) {
+            for (y in y0..y1) {
+                for (x in x0..x1) {
+                    if (x in 0 until w && y in 0 until h) {
+                        mask[y * w + x] = true
+                        depth[y * w + x] = z
+                    }
+                }
+            }
+        }
+
+        // Head + neck
+        fillRect(42, 54, 6, 22, 6f)
+        fillRect(45, 51, 23, 27, 3f)
+        // Torso
+        fillRect(38, 58, 28, 64, 7f)
+        // Horizontal T-pose arms!
+        fillRect(8, 37, 30, 36, 3f)
+        fillRect(59, 88, 30, 36, 3f)
+        // Legs
+        fillRect(39, 46, 65, 114, 4f)
+        fillRect(50, 57, 65, 114, 4f)
+
+        val analysis = com.example.engine.AnalyzedImage(
+            width = w,
+            height = h,
+            pixels = pixels,
+            foregroundMask = mask,
+            depthMap = depth,
+            palette = CharacterPalette(0xFF334455.toInt(), 0, 0xFFFF8822.toInt(), 0xFF334455.toInt(), 0, 0, 0, 0, 0, 0),
+            fgBoundingBox = floatArrayOf(8f / w, 6f / h, 88f / w, 114f / h),
+            depthUnitIsPixelRadius = true
+        )
+
+        val tPoseRig = com.example.engine.OnDevice3DGenerator.generate(
+            engineId = "autorig_humanoid",
+            engineName = "PhotoSculpt Rig 3D",
+            characterName = "TPoseHero",
+            analysis = analysis,
+            style = BodyStyle.HEROIC,
+            depthScale = 1.0f
+        )
+
+        assertTrue("Expected T-pose forearm", (tPoseRig.parts[RigPartId.FOREARM_L]?.vertexCount ?: 0) > 0)
+        assertTrue("Expected T-pose hand", (tPoseRig.parts[RigPartId.HAND_L]?.vertexCount ?: 0) > 0)
+        assertTrue("Expected wide T-pose arm angle", tPoseRig.armRestOutwardDeg > 55f)
+
+        // Also test cloud unified mesh -> auto-rig conversion
+        val unified = com.example.engine.OnDevice3DGenerator.generate(
+            engineId = "depth_relief_3d",
+            engineName = "Unified",
+            characterName = "CloudRaw",
+            analysis = analysis,
+            style = BodyStyle.HEROIC,
+            depthScale = 1.0f
+        ).parts[RigPartId.FULL_MESH_BODY]!!
+
+        val autoRigged = com.example.engine.OnDevice3DGenerator.autoRigCloudMeshIfHumanoid(unified, analysis.palette)
+        assertNotNull("Expected humanoid cloud mesh to auto-rig", autoRigged)
+        assertTrue(autoRigged!!.first.containsKey(RigPartId.HEAD))
+        assertTrue(autoRigged.first.containsKey(RigPartId.THIGH_L))
+
+        val exportedGlb = MeshParsers.exportCharacterToGlb(tPoseRig)
+        assertTrue(exportedGlb.size > 1000)
+        val glbBuf = ByteBuffer.wrap(exportedGlb).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(0x46546C67, glbBuf.int) // glTF
+        assertEquals(2, glbBuf.int)
+        assertEquals(exportedGlb.size, glbBuf.int)
+        val jsonLen = glbBuf.int
+        assertEquals(0x4E4F534A, glbBuf.int) // JSON
+        val jsonBytes = ByteArray(jsonLen)
+        glbBuf.get(jsonBytes)
+        val jsonText = jsonBytes.toString(Charsets.UTF_8)
+        assertTrue("Expected skeletal parent-child hierarchy in GLB", jsonText.contains("\"children\""))
+        assertTrue("Expected UPPER_ARM_L node in GLB", jsonText.contains("\"UPPER_ARM_L\""))
+
+        // Verify outward normals on both smooth and faceted low-poly meshes
+        listOf("autorig_humanoid", "facet_lowpoly_3d").forEach { engineId ->
+            val ch = com.example.engine.OnDevice3DGenerator.generate(
+                engineId = engineId,
+                engineName = engineId,
+                characterName = "NormalCheck",
+                analysis = analysis,
+                style = BodyStyle.HEROIC,
+                depthScale = 1.0f
+            )
+            val head = ch.parts[RigPartId.HEAD]!!
+            var frontDotSum = 0f
+            var frontCount = 0
+            for (i in 0 until head.vertexCount) {
+                val z = head.positions[i * 3 + 2]
+                val nz = head.normals[i * 3 + 2]
+                if (z > 0.02f) {
+                    frontDotSum += nz
+                    frontCount++
+                }
+            }
+            assertTrue("$engineId front vertices must have outward +Z normals", frontCount > 0 && frontDotSum / frontCount > 0.3f)
         }
     }
 }
