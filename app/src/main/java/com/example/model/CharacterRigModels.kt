@@ -21,6 +21,60 @@ enum class RigPartId {
     FULL_MESH_BODY
 }
 
+enum class SubjectType(val label: String, val supportsHumanoidRig: Boolean) {
+    HUMANOID("Character / Humanoid", true),
+    VEHICLE("Car / Vehicle", false),
+    WEAPON_TOOL("Weapon / Tool", false),
+    CREATURE("Creature / Animal", false),
+    OBJECT_PROP("3D Object / Prop", false)
+}
+
+enum class CrossSectionStyle {
+    ORGANIC_ROUNDED,
+    BOX_CHAMFERED,
+    BLADE_TAPERED,
+    CYLINDRICAL
+}
+
+enum class ViewAngleSlot(val label: String, val shortLabel: String) {
+    FRONT("Front View", "Front"),
+    RIGHT_SIDE("Right Side", "Side"),
+    BACK("Back View", "Back"),
+    LEFT_SIDE("Left Side", "Left")
+}
+
+enum class InputMode(val label: String) {
+    SINGLE_PHOTO("Single Photo"),
+    CHARACTER_SHEET("Character Sheet"),
+    MULTI_ANGLE("Multi-Angle")
+}
+
+enum class ReconstructionSource(val label: String) {
+    CLOUD_HF_GLB("Cloud AI 3D"),
+    MULTI_VIEW_HULL("Multi-View 3D"),
+    SINGLE_VIEW_SCULPT("Single-View 3D")
+}
+
+data class DetectedSheetPanel(
+    val angle: ViewAngleSlot,
+    val x0: Float,
+    val y0: Float,
+    val x1: Float,
+    val y1: Float
+)
+
+data class AiShapeProfile(
+    val subjectType: SubjectType = SubjectType.HUMANOID,
+    val crossSectionStyle: CrossSectionStyle = CrossSectionStyle.ORGANIC_ROUNDED,
+    val depthToWidthRatio: Float = 0.85f,
+    val isTurnaroundSheet: Boolean = false,
+    val suggestedName: String = "3D Model",
+    val summaryNote: String = "",
+    val estimatedBackColorRgb: Int? = null,
+    val detectedPanels: List<DetectedSheetPanel> = emptyList(),
+    val fromGeminiAi: Boolean = false
+)
+
 class MeshData(
     val positions: FloatArray,
     val normals: FloatArray,
@@ -99,6 +153,7 @@ enum class CameraPreset(val label: String, val yawDeg: Float, val pitchDeg: Floa
     THREE_QUARTER("3/4 Hero", 28f, 14f, 3.35f),
     FRONT_PORTRAIT("Front", 0f, 10f, 3.15f),
     SIDE_PROFILE("Side", 78f, 12f, 3.25f),
+    BACK_VIEW("Back", 180f, 12f, 3.20f),
     LOW_ANGLE_HERO("Low Angle", -22f, -6f, 2.95f),
     TURNTABLE_AUTO("Auto 360°", 0f, 16f, 3.45f)
 }
@@ -115,7 +170,11 @@ data class RiggedCharacter(
     val bodyStyle: BodyStyle,
     val generationMs: Long,
     val partPivots: Map<RigPartId, FloatArray> = emptyMap(),
-    val armRestOutwardDeg: Float = 0f
+    val armRestOutwardDeg: Float = 0f,
+    val subjectType: SubjectType = SubjectType.HUMANOID,
+    val reconstructionSource: ReconstructionSource = ReconstructionSource.SINGLE_VIEW_SCULPT,
+    val viewAngleCount: Int = 1,
+    val aiSummaryNote: String = ""
 ) {
     val totalVertices: Int
         get() = parts.values.sumOf { it.vertexCount }

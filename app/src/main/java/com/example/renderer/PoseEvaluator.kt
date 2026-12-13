@@ -475,6 +475,40 @@ object PoseEvaluator {
                     armRRotX = 14f * turn, armRRotZ = -20f, forearmRRotX = -25f
                 )
             }
+
+            // --- VEHICLE / OBJECT SHOWCASE (6) ---
+            "obj_turntable" -> SkeletonPose(
+                pelvisRotY = t * 360f
+            )
+            "obj_cruise" -> SkeletonPose(
+                pelvisOffsetY = 0.015f * abs(w4),
+                pelvisOffsetZ = 0.04f * w1,
+                pelvisRotX = 2.5f * w2,
+                pelvisRotY = 16f * w1,
+                pelvisRotZ = 4.5f * c1
+            )
+            "obj_hover" -> SkeletonPose(
+                pelvisOffsetY = 0.14f + 0.06f * w1,
+                pelvisRotX = 7f * c1,
+                pelvisRotY = t * 180f,
+                pelvisRotZ = 6f * w1
+            )
+            "obj_hero_tilt" -> SkeletonPose(
+                pelvisOffsetY = 0.03f * abs(w1),
+                pelvisRotX = -5f + 4f * w2,
+                pelvisRotY = 55f * w1
+            )
+            "obj_bounce" -> SkeletonPose(
+                pelvisOffsetY = 0.16f * abs(w1),
+                pelvisRotY = t * 360f,
+                pelvisRotZ = 5f * w2
+            )
+            "obj_inspect" -> SkeletonPose(
+                pelvisOffsetY = 0.08f,
+                pelvisRotX = 18f * w1,
+                pelvisRotY = t * 360f,
+                pelvisRotZ = 8f * c1
+            )
             else -> SkeletonPose()
         }
     }

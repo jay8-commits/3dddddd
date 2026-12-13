@@ -56,13 +56,15 @@ object HuggingFaceGradioClient {
     suspend fun generateFromCloudOrFallback(
         engine: ImageTo3DEngine,
         bitmap: Bitmap,
-        analysis: AnalyzedImage,
+        multiViewSet: MultiViewAnalyzedSet,
         characterName: String,
         bodyStyle: BodyStyle,
         depthScale: Float,
         hfToken: String,
         customSpaceOverride: String? = null
     ): Cloud3DResult = withContext(Dispatchers.IO) {
+        val analysis = multiViewSet.primaryFront
+        val aiProfile = multiViewSet.aiProfile
         val candidateSpaces = buildList {
             customSpaceOverride?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
             engine.hfSpaceId?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -72,11 +74,11 @@ object HuggingFaceGradioClient {
         }
 
         if (candidateSpaces.isEmpty()) {
-            val local = OnDevice3DGenerator.generate(
+            val local = Universal3DReconstructor.generateUniversal(
                 engineId = "autorig_humanoid",
                 engineName = engine.name,
                 characterName = characterName,
-                analysis = analysis,
+                multiViewSet = multiViewSet,
                 style = bodyStyle,
                 depthScale = depthScale
             )
@@ -84,7 +86,6 @@ object HuggingFaceGradioClient {
         }
 
         val start = System.currentTimeMillis()
-        // Preserve aspect ratio up to 768px (prevents portrait squash!)
         val maxDim = max(bitmap.width, bitmap.height).coerceAtLeast(1)
         val scaleFactor = if (maxDim > 768) 768f / maxDim else 1f
         val targetW = (bitmap.width * scaleFactor).toInt().coerceAtLeast(64)
@@ -143,7 +144,9 @@ object HuggingFaceGradioClient {
                     continue
                 }
 
-                val autoRigged = OnDevice3DGenerator.autoRigCloudMeshIfHumanoid(parsedMesh, analysis.palette)
+                val autoRigged = if (aiProfile.subjectType == com.example.model.SubjectType.HUMANOID) {
+                    OnDevice3DGenerator.autoRigCloudMeshIfHumanoid(parsedMesh, analysis.palette)
+                } else null
                 val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(50L)
 
                 val cloudCharacter = if (autoRigged != null) {
@@ -159,20 +162,28 @@ object HuggingFaceGradioClient {
                         bodyStyle = bodyStyle,
                         generationMs = elapsed,
                         partPivots = autoRigged.second.first,
-                        armRestOutwardDeg = autoRigged.second.second
+                        armRestOutwardDeg = autoRigged.second.second,
+                        subjectType = aiProfile.subjectType,
+                        reconstructionSource = com.example.model.ReconstructionSource.CLOUD_HF_GLB,
+                        viewAngleCount = multiViewSet.views.size,
+                        aiSummaryNote = aiProfile.summaryNote
                     )
                 } else {
                     RiggedCharacter(
                         id = UUID.randomUUID().toString(),
                         name = characterName,
                         engineId = engine.id,
-                        engineName = engine.name,
-                        sourceNote = "Cloud 3D mesh from HF Space: $spaceId",
+                        engineName = "${engine.name} (Cloud 3D)",
+                        sourceNote = "Cloud 3D mesh from HF Space: $spaceId (${aiProfile.subjectType.label})",
                         isArticulatedRig = false,
                         parts = mapOf(RigPartId.FULL_MESH_BODY to parsedMesh),
                         palette = analysis.palette,
                         bodyStyle = bodyStyle,
-                        generationMs = elapsed
+                        generationMs = elapsed,
+                        subjectType = aiProfile.subjectType,
+                        reconstructionSource = com.example.model.ReconstructionSource.CLOUD_HF_GLB,
+                        viewAngleCount = multiViewSet.views.size,
+                        aiSummaryNote = aiProfile.summaryNote
                     )
                 }
                 return@withContext Cloud3DResult.Success(cloudCharacter)
@@ -184,10 +195,10 @@ object HuggingFaceGradioClient {
         fallback(
             engine = engine,
             characterName = characterName,
-            analysis = analysis,
+            multiViewSet = multiViewSet,
             bodyStyle = bodyStyle,
             depthScale = depthScale,
-            reason = "$lastFailureReason — built volumetric 3D from your photo on-device!"
+            reason = "$lastFailureReason — built ${multiViewSet.views.size}-view 3D locally!"
         )
     }
 
@@ -454,19 +465,19 @@ object HuggingFaceGradioClient {
     private fun fallback(
         engine: ImageTo3DEngine,
         characterName: String,
-        analysis: AnalyzedImage,
+        multiViewSet: MultiViewAnalyzedSet,
         bodyStyle: BodyStyle,
         depthScale: Float,
         reason: String
     ): Cloud3DResult.FallbackToLocal {
-        val localChar = OnDevice3DGenerator.generate(
+        val localChar = Universal3DReconstructor.generateUniversal(
             engineId = "autorig_humanoid",
-            engineName = "${engine.name} → PhotoSculpt 3D",
+            engineName = "${engine.name} → Universal 3D",
             characterName = characterName,
-            analysis = analysis,
+            multiViewSet = multiViewSet,
             style = bodyStyle,
             depthScale = depthScale,
-            sourceNote = reason
+            sourceNoteOverride = reason
         )
         return Cloud3DResult.FallbackToLocal(localChar, reason)
     }

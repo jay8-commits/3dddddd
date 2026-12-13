@@ -68,8 +68,9 @@ fun MovesPanel(
     onGoToExport: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val filteredMoves = remember(state.moveCategory, state.moveSearchQuery) {
-        AnimationLibrary.filter(state.moveCategory, state.moveSearchQuery)
+    val isArticulatedHumanoid = state.character?.isArticulatedRig != false
+    val filteredMoves = remember(isArticulatedHumanoid, state.moveCategory, state.moveSearchQuery) {
+        AnimationLibrary.filterForSubject(isArticulatedHumanoid, state.moveCategory, state.moveSearchQuery)
     }
 
     LazyColumn(
@@ -186,13 +187,46 @@ fun MovesPanel(
             }
         }
 
-        // Search & Categories
+        // Search & Categories (or Vehicle/Object Showcase Banner)
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!isArticulatedHumanoid) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                        shape = MaterialTheme.shapes.medium,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                        modifier = Modifier.testTag("showcase_mode_banner")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Vehicle & Object Showcase Mode",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Auto-detected ${state.character?.subjectType?.label ?: "3D Object"}. Showing smooth 360° inspection & motion rigs without skeletal distortion.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = state.moveSearchQuery,
                     onValueChange = onSearchChange,
-                    placeholder = { Text("Search moves (dance, kick, backflip, wave...)") },
+                    placeholder = {
+                        Text(
+                            if (isArticulatedHumanoid) "Search moves (dance, kick, backflip, wave...)"
+                            else "Search showcase motions (turntable, cruise, hover...)"
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                     singleLine = true,
                     modifier = Modifier
@@ -201,17 +235,19 @@ fun MovesPanel(
                     shape = MaterialTheme.shapes.medium
                 )
 
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(AnimationCategory.entries) { cat ->
-                        FilterChip(
-                            selected = state.moveCategory == cat,
-                            onClick = { onCategoryChange(cat) },
-                            label = { Text(cat.label) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                selectedLabelColor = MaterialTheme.colorScheme.primary
+                if (isArticulatedHumanoid) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(AnimationCategory.entries) { cat ->
+                            FilterChip(
+                                selected = state.moveCategory == cat,
+                                onClick = { onCategoryChange(cat) },
+                                label = { Text(cat.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary
+                                )
                             )
-                        )
+                        }
                     }
                 }
 

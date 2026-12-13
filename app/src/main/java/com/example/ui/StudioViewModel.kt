@@ -12,23 +12,31 @@ import androidx.core.graphics.scale
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
+import com.example.ai.AiAnalysisOutcome
+import com.example.ai.AiShapeAnalyzer
+import com.example.engine.AnalyzedImage
 import com.example.engine.Cloud3DResult
 import com.example.engine.HuggingFaceGradioClient
 import com.example.engine.ImageAnalyzer
-import com.example.engine.OnDevice3DGenerator
+import com.example.engine.MultiViewAnalyzedSet
+import com.example.engine.Universal3DReconstructor
 import com.example.export.ExportedVideoRecord
 import com.example.export.Mp4VideoExporter
 import com.example.export.StudioPreferencesStore
 import com.example.export.VideoAspectPreset
 import com.example.export.VideoExportConfig
+import com.example.model.AiShapeProfile
 import com.example.model.AnimationCategory
-import com.example.model.AnimationLibrary
 import com.example.model.BodyStyle
 import com.example.model.CameraPreset
+import com.example.model.CrossSectionStyle
 import com.example.model.EngineRuntimeType
+import com.example.model.InputMode
 import com.example.model.OpenSource3DEngines
 import com.example.model.RiggedCharacter
 import com.example.model.StageBackdrop
+import com.example.model.SubjectType
+import com.example.model.ViewAngleSlot
 import com.example.renderer.GlCharacterRenderer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +47,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.max
 
 data class StarterSample(
     val id: String,
@@ -67,14 +76,21 @@ enum class EngineFilter(val label: String) {
 
 data class StudioUiState(
     val activeTab: StudioTab = StudioTab.FORGE,
+    val inputMode: InputMode = InputMode.SINGLE_PHOTO,
     val selectedSampleId: String? = "cyber_knight",
     val selectedPhotoUri: Uri? = null,
     val previewBitmap: Bitmap? = null,
+    val sheetBitmap: Bitmap? = null,
+    val angleBitmaps: Map<ViewAngleSlot, Bitmap> = emptyMap(),
     val characterName: String = "Cyber Knight",
     val selectedEngineId: String = "autorig_humanoid",
     val engineFilter: EngineFilter = EngineFilter.ALL,
     val bodyStyle: BodyStyle = BodyStyle.HEROIC,
     val depthScale: Float = 1.0f,
+    val isAnalyzingAi: Boolean = false,
+    val aiProfile: AiShapeProfile? = null,
+    val subjectOverride: SubjectType? = null,
+    val aiStatusNotice: String? = null,
     val isGenerating3D: Boolean = false,
     val generationBanner: String? = null,
     val character: RiggedCharacter? = null,
@@ -126,20 +142,54 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(activeTab = tab) }
     }
 
+    fun setInputMode(mode: InputMode) {
+        val prev = _uiState.value
+        if (prev.inputMode == mode) return
+
+        if (mode == InputMode.CHARACTER_SHEET && prev.selectedSampleId == null && prev.previewBitmap != null) {
+            val sourceSheet = prev.sheetBitmap ?: prev.previewBitmap
+            _uiState.update {
+                it.copy(
+                    inputMode = mode,
+                    sheetBitmap = sourceSheet,
+                    aiProfile = null,
+                    aiStatusNotice = null
+                )
+            }
+            generate3DCharacter()
+        } else {
+            _uiState.update { it.copy(inputMode = mode) }
+        }
+    }
+
     fun selectStarterSample(sample: StarterSample) {
         viewModelScope.launch {
             val bmp = withContext(Dispatchers.IO) {
                 BitmapFactory.decodeResource(getApplication<Application>().resources, sample.drawableRes)
             }
+            val starterProfile = AiShapeProfile(
+                subjectType = SubjectType.HUMANOID,
+                crossSectionStyle = CrossSectionStyle.ORGANIC_ROUNDED,
+                depthToWidthRatio = 0.72f,
+                suggestedName = sample.name,
+                summaryNote = "Starter 3D Hero Character (${sample.subtitle})",
+                fromGeminiAi = false
+            )
             _uiState.update {
                 it.copy(
+                    inputMode = InputMode.SINGLE_PHOTO,
                     selectedSampleId = sample.id,
                     selectedPhotoUri = null,
                     previewBitmap = bmp,
-                    characterName = sample.name
+                    sheetBitmap = null,
+                    angleBitmaps = if (bmp != null) mapOf(ViewAngleSlot.FRONT to bmp) else emptyMap(),
+                    characterName = sample.name,
+                    aiProfile = starterProfile,
+                    subjectOverride = null,
+                    aiStatusNotice = null
                 )
             }
-            generate3DCharacter()
+            generate3DCharacter(skipAiAnalysis = true)
         }
     }
 
@@ -154,13 +204,105 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             _uiState.update {
                 it.copy(
+                    inputMode = InputMode.SINGLE_PHOTO,
                     selectedSampleId = null,
                     selectedPhotoUri = uri,
                     previewBitmap = bmp,
-                    characterName = "Custom Hero"
+                    sheetBitmap = null,
+                    angleBitmaps = mapOf(ViewAngleSlot.FRONT to bmp),
+                    characterName = "Custom 3D Model",
+                    aiProfile = null,
+                    subjectOverride = null,
+                    aiStatusNotice = null
                 )
             }
             generate3DCharacter()
+        }
+    }
+
+    fun uploadTurnaroundSheet(uri: Uri) {
+        viewModelScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                loadBitmapFromUri(uri)
+            }
+            if (bmp == null) {
+                showMessage("Could not decode character sheet image.")
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    inputMode = InputMode.CHARACTER_SHEET,
+                    selectedSampleId = null,
+                    selectedPhotoUri = uri,
+                    previewBitmap = bmp,
+                    sheetBitmap = bmp,
+                    angleBitmaps = mapOf(ViewAngleSlot.FRONT to bmp),
+                    characterName = "Turnaround Model",
+                    aiProfile = null,
+                    subjectOverride = null,
+                    aiStatusNotice = null
+                )
+            }
+            generate3DCharacter()
+        }
+    }
+
+    fun selectAnglePhoto(slot: ViewAngleSlot, uri: Uri) {
+        viewModelScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                loadBitmapFromUri(uri)
+            }
+            if (bmp == null) {
+                showMessage("Could not decode ${slot.label} image.")
+                return@launch
+            }
+            _uiState.update { cur ->
+                val baseAngles = if (cur.selectedSampleId != null) emptyMap() else cur.angleBitmaps
+                val updated = LinkedHashMap<ViewAngleSlot, Bitmap>(baseAngles).apply {
+                    put(slot, bmp)
+                }
+                val primaryPreview = updated[ViewAngleSlot.FRONT] ?: updated.values.firstOrNull()
+                val nextName = if (cur.selectedSampleId != null || cur.characterName.isBlank()) {
+                    "Multi-Angle Model"
+                } else {
+                    cur.characterName
+                }
+                cur.copy(
+                    inputMode = if (cur.inputMode == InputMode.SINGLE_PHOTO) InputMode.MULTI_ANGLE else cur.inputMode,
+                    selectedSampleId = null,
+                    selectedPhotoUri = uri,
+                    angleBitmaps = updated,
+                    previewBitmap = primaryPreview,
+                    characterName = nextName,
+                    aiProfile = null,
+                    aiStatusNotice = null
+                )
+            }
+            generate3DCharacter()
+        }
+    }
+
+    fun removeAnglePhoto(slot: ViewAngleSlot) {
+        val cur = _uiState.value
+        val updated = LinkedHashMap(cur.angleBitmaps).apply { remove(slot) }
+        val primaryPreview = updated[ViewAngleSlot.FRONT] ?: updated.values.firstOrNull()
+        _uiState.update {
+            it.copy(
+                angleBitmaps = updated,
+                previewBitmap = primaryPreview,
+                aiProfile = null,
+                aiStatusNotice = null
+            )
+        }
+        if (updated.isNotEmpty()) {
+            generate3DCharacter()
+        }
+    }
+
+    fun setSubjectOverride(override: SubjectType?) {
+        _uiState.update { it.copy(subjectOverride = override) }
+        if (_uiState.value.previewBitmap != null) {
+            generate3DCharacter(reuseCachedAiProfile = true)
         }
     }
 
@@ -170,7 +312,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.previewBitmap != null &&
             OpenSource3DEngines.findById(engineId).runtimeType == EngineRuntimeType.ON_DEVICE_INSTANT
         ) {
-            generate3DCharacter()
+            generate3DCharacter(reuseCachedAiProfile = true)
         }
     }
 
@@ -183,7 +325,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.previewBitmap != null &&
             OpenSource3DEngines.findById(_uiState.value.selectedEngineId).runtimeType == EngineRuntimeType.ON_DEVICE_INSTANT
         ) {
-            generate3DCharacter()
+            generate3DCharacter(reuseCachedAiProfile = true)
         }
     }
 
@@ -191,78 +333,240 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(depthScale = scale) }
     }
 
-    fun generate3DCharacter() {
+    fun generate3DCharacter(
+        skipAiAnalysis: Boolean = false,
+        reuseCachedAiProfile: Boolean = false
+    ) {
         val state = _uiState.value
-        val bitmap = state.previewBitmap ?: return
+        val rawAngles = if (state.angleBitmaps.isNotEmpty()) {
+            state.angleBitmaps
+        } else {
+            state.previewBitmap?.let { mapOf(ViewAngleSlot.FRONT to it) } ?: emptyMap()
+        }
+        val primaryBitmap = rawAngles[ViewAngleSlot.FRONT] ?: rawAngles.values.firstOrNull() ?: return
         val engine = OpenSource3DEngines.findById(state.selectedEngineId)
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isGenerating3D = true, generationBanner = null) }
+            _uiState.update {
+                it.copy(
+                    isGenerating3D = true,
+                    generationBanner = null
+                )
+            }
             try {
-                val analysis = withContext(Dispatchers.Default) {
-                    ImageAnalyzer.analyze(bitmap)
+                // 1. Analyze primary image & compute local heuristic fallback
+                val initialFrontAnalysis = withContext(Dispatchers.Default) {
+                    ImageAnalyzer.analyze(primaryBitmap)
                 }
+                val localFallback = withContext(Dispatchers.Default) {
+                    ImageAnalyzer.inferLocalHeuristicProfile(initialFrontAnalysis, state.characterName)
+                }
+
+                // 2. Run Gemini AI shape + sheet detection unless starter sample or reusing cached profile
+                var workingAngles = rawAngles
+                val analyzedProfile: AiShapeProfile
+                if (skipAiAnalysis) {
+                    analyzedProfile = state.aiProfile ?: localFallback
+                } else if (reuseCachedAiProfile && state.aiProfile != null) {
+                    analyzedProfile = state.aiProfile
+                } else {
+                    _uiState.update { it.copy(isAnalyzingAi = true) }
+                    val aiInput = if (state.inputMode == InputMode.CHARACTER_SHEET && state.sheetBitmap != null && rawAngles.size <= 1) {
+                        mapOf(ViewAngleSlot.FRONT to state.sheetBitmap)
+                    } else {
+                        rawAngles
+                    }
+                    val outcome = AiShapeAnalyzer.analyzeImages(
+                        angleBitmaps = aiInput,
+                        preferSheetDetection = (state.inputMode == InputMode.CHARACTER_SHEET),
+                        fallbackProfile = localFallback
+                    )
+                    when (outcome) {
+                        is AiAnalysisOutcome.Success -> {
+                            analyzedProfile = outcome.profile
+                            _uiState.update {
+                                it.copy(
+                                    isAnalyzingAi = false,
+                                    aiProfile = analyzedProfile,
+                                    aiStatusNotice = null
+                                )
+                            }
+                        }
+                        is AiAnalysisOutcome.Unavailable -> {
+                            analyzedProfile = outcome.fallbackProfile
+                            _uiState.update {
+                                it.copy(
+                                    isAnalyzingAi = false,
+                                    aiProfile = analyzedProfile,
+                                    aiStatusNotice = outcome.errorNotice
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. Auto-split Turnaround Character Sheet if requested OR detected by AI
+                    val sheetCandidate = state.sheetBitmap ?: primaryBitmap
+                    val shouldTrySheetSplit = state.selectedSampleId == null &&
+                        rawAngles.size <= 1 &&
+                        (state.inputMode == InputMode.CHARACTER_SHEET || analyzedProfile.isTurnaroundSheet)
+                    if (shouldTrySheetSplit) {
+                        val splitViews = withContext(Dispatchers.Default) {
+                            ImageAnalyzer.splitTurnaroundSheet(sheetCandidate, analyzedProfile.detectedPanels)
+                        }
+                        if (splitViews.size >= 2) {
+                            workingAngles = splitViews
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    inputMode = if (cur.inputMode == InputMode.SINGLE_PHOTO) InputMode.CHARACTER_SHEET else cur.inputMode,
+                                    sheetBitmap = sheetCandidate,
+                                    angleBitmaps = splitViews,
+                                    previewBitmap = splitViews[ViewAngleSlot.FRONT] ?: splitViews.values.first()
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 4. Apply explicit user SubjectType override if chosen
+                val effectiveProfile = state.subjectOverride?.let { ov ->
+                    val ovCross = when (ov) {
+                        SubjectType.VEHICLE -> CrossSectionStyle.BOX_CHAMFERED
+                        SubjectType.WEAPON_TOOL -> CrossSectionStyle.BLADE_TAPERED
+                        SubjectType.HUMANOID -> CrossSectionStyle.ORGANIC_ROUNDED
+                        else -> analyzedProfile.crossSectionStyle
+                    }
+                    val ovDepth = when (ov) {
+                        SubjectType.VEHICLE -> max(analyzedProfile.depthToWidthRatio, 0.56f)
+                        SubjectType.HUMANOID -> analyzedProfile.depthToWidthRatio.coerceIn(0.45f, 0.90f)
+                        else -> analyzedProfile.depthToWidthRatio
+                    }
+                    analyzedProfile.copy(
+                        subjectType = ov,
+                        crossSectionStyle = ovCross,
+                        depthToWidthRatio = ovDepth
+                    )
+                } ?: analyzedProfile
+
+                // 5. Analyze all angle views in workingAngles
+                val analyzedViews = withContext(Dispatchers.Default) {
+                    val map = LinkedHashMap<ViewAngleSlot, AnalyzedImage>(workingAngles.size)
+                    if (workingAngles === rawAngles && workingAngles.size == 1) {
+                        val onlyKey = workingAngles.keys.first()
+                        map[onlyKey] = initialFrontAnalysis
+                    } else {
+                        workingAngles.forEach { (slot, bmp) ->
+                            map[slot] = ImageAnalyzer.analyze(bmp)
+                        }
+                    }
+                    map
+                }
+
+                val primaryAnalyzed = analyzedViews[ViewAngleSlot.FRONT] ?: analyzedViews.values.first()
+                val multiViewSet = MultiViewAnalyzedSet(
+                    views = analyzedViews,
+                    primaryFront = primaryAnalyzed,
+                    aiProfile = effectiveProfile
+                )
+
+                val latestName = _uiState.value.characterName
+                val finalName = if (effectiveProfile.fromGeminiAi &&
+                    effectiveProfile.suggestedName.isNotBlank() &&
+                    (latestName == "Custom 3D Model" ||
+                        latestName == "Turnaround Model" ||
+                        latestName == "Multi-Angle Model" ||
+                        latestName == "Custom Hero")
+                ) {
+                    effectiveProfile.suggestedName
+                } else {
+                    latestName
+                }
+
+                val cloudSingleBmp = workingAngles[ViewAngleSlot.FRONT] ?: primaryBitmap
+
+                // 6. Run Instant Universal / Multi-View 3D or Cloud HF + Universal Fallback
                 if (engine.runtimeType == EngineRuntimeType.ON_DEVICE_INSTANT) {
                     val generated = withContext(Dispatchers.Default) {
-                        OnDevice3DGenerator.generate(
+                        Universal3DReconstructor.generateUniversal(
                             engineId = engine.id,
                             engineName = engine.name,
-                            characterName = state.characterName,
-                            analysis = analysis,
-                            style = state.bodyStyle,
-                            depthScale = state.depthScale
+                            characterName = finalName,
+                            multiViewSet = multiViewSet,
+                            style = _uiState.value.bodyStyle,
+                            depthScale = _uiState.value.depthScale
                         )
                     }
-                    _uiState.update {
-                        it.copy(
-                            isGenerating3D = false,
-                            character = generated,
-                            generationBanner = "3D character ready using ${engine.name}!"
-                        )
-                    }
+                    applyGeneratedCharacter(
+                        generated = generated,
+                        resolvedName = finalName,
+                        banner = "${generated.subjectType.label} ready (${generated.viewAngleCount}-view • ${engine.name})"
+                    )
                 } else {
                     when (
                         val res = HuggingFaceGradioClient.generateFromCloudOrFallback(
                             engine = engine,
-                            bitmap = bitmap,
-                            analysis = analysis,
-                            characterName = state.characterName,
-                            bodyStyle = state.bodyStyle,
-                            depthScale = state.depthScale,
+                            bitmap = cloudSingleBmp,
+                            multiViewSet = multiViewSet,
+                            characterName = finalName,
+                            bodyStyle = _uiState.value.bodyStyle,
+                            depthScale = _uiState.value.depthScale,
                             hfToken = hfToken.value,
                             customSpaceOverride = customSpace.value.takeIf { it.isNotBlank() }
                         )
                     ) {
                         is Cloud3DResult.Success -> {
-                            _uiState.update {
-                                it.copy(
-                                    isGenerating3D = false,
-                                    character = res.character,
-                                    generationBanner = "3D model ready from ${engine.name}!",
-                                    statusSnackbar = "3D mesh ready from ${engine.name}!"
-                                )
-                            }
+                            applyGeneratedCharacter(
+                                generated = res.character,
+                                resolvedName = finalName,
+                                banner = "Cloud 3D ready from ${engine.name} (${res.character.subjectType.label})!",
+                                snackbar = "Cloud 3D mesh ready from ${engine.name}!"
+                            )
                         }
                         is Cloud3DResult.FallbackToLocal -> {
-                            _uiState.update {
-                                it.copy(
-                                    isGenerating3D = false,
-                                    character = res.character,
-                                    generationBanner = res.cloudNotice,
-                                    statusSnackbar = res.cloudNotice
-                                )
-                            }
+                            applyGeneratedCharacter(
+                                generated = res.character,
+                                resolvedName = finalName,
+                                banner = res.cloudNotice,
+                                snackbar = res.cloudNotice
+                            )
                         }
                     }
                 }
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
+                        isAnalyzingAi = false,
                         isGenerating3D = false,
                         statusSnackbar = "3D generation error: ${e.localizedMessage ?: "Unknown error"}"
                     )
                 }
             }
+        }
+    }
+
+    private fun applyGeneratedCharacter(
+        generated: RiggedCharacter,
+        resolvedName: String,
+        banner: String,
+        snackbar: String? = null
+    ) {
+        _uiState.update { cur ->
+            val wasObjAnim = cur.activeAnimationId.startsWith("obj_")
+            val nextAnimId = when {
+                !generated.isArticulatedRig && !wasObjAnim -> "obj_turntable"
+                generated.isArticulatedRig && wasObjAnim -> "dance_hiphop"
+                else -> cur.activeAnimationId
+            }
+            val nextCombos = if (nextAnimId != cur.activeAnimationId) emptyList() else cur.comboSequenceIds
+            cur.copy(
+                isAnalyzingAi = false,
+                isGenerating3D = false,
+                characterName = resolvedName,
+                character = generated,
+                activeAnimationId = nextAnimId,
+                comboSequenceIds = nextCombos,
+                generationBanner = banner,
+                statusSnackbar = snackbar ?: cur.statusSnackbar
+            )
         }
     }
 
@@ -344,7 +648,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun exportMp4Video() {
         val st = _uiState.value
         val ch = st.character ?: run {
-            showMessage("Generate a 3D character first!")
+            showMessage("Generate a 3D model first!")
             return
         }
         if (st.isExportingVideo) return
@@ -380,7 +684,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update { it.copy(exportProgress = prog, exportStatusText = msg) }
                 }
 
-                // Auto-save into Movies/RigForge3D via MediaStore
                 val savedGallery = Mp4VideoExporter.saveToMoviesGallery(getApplication(), record)
                 val finalRecord = record.copy(savedToGallery = savedGallery)
                 prefsStore.addExportRecord(finalRecord)
@@ -428,12 +731,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             showMessage("Video file not found on cache.")
             return
         }
-        Mp4VideoExporter.shareFile(getApplication(), file, "video/mp4", "Share 3D Character Video")
+        Mp4VideoExporter.shareFile(getApplication(), file, "video/mp4", "Share 3D Model Video")
     }
 
     fun exportAndShareGlb() {
         val ch = _uiState.value.character ?: run {
-            showMessage("Generate a 3D character first!")
+            showMessage("Generate a 3D model first!")
             return
         }
         viewModelScope.launch {

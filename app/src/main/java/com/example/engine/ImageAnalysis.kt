@@ -3,7 +3,12 @@ package com.example.engine
 import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.core.graphics.scale
+import com.example.model.AiShapeProfile
 import com.example.model.CharacterPalette
+import com.example.model.CrossSectionStyle
+import com.example.model.DetectedSheetPanel
+import com.example.model.SubjectType
+import com.example.model.ViewAngleSlot
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -20,11 +25,21 @@ data class AnalyzedImage(
     val depthUnitIsPixelRadius: Boolean = false
 )
 
+data class MultiViewAnalyzedSet(
+    val views: Map<ViewAngleSlot, AnalyzedImage>,
+    val primaryFront: AnalyzedImage,
+    val aiProfile: AiShapeProfile
+)
+
 object ImageAnalyzer {
 
-    fun analyze(bitmap: Bitmap, targetWidth: Int = 144, targetHeight: Int = 208): AnalyzedImage {
+    fun analyze(
+        bitmap: Bitmap,
+        targetWidth: Int = 144,
+        targetHeight: Int = 208
+    ): AnalyzedImage {
         // Pass 1: Fast scan on full image to find clean subject bounds & drop stray dust/sparks
-        val coarseW = 96
+        val coarseW = 112
         val coarseH = 128
         val coarseBmp = bitmap.scale(coarseW, coarseH)
         val coarsePixels = IntArray(coarseW * coarseH)
@@ -64,8 +79,16 @@ object ImageAnalyzer {
         val srcH = ((normY1 - normY0) * bitmap.height).toInt().coerceIn(1, bitmap.height - srcY0)
 
         val cropAspect = srcW.toFloat() / srcH.toFloat()
-        val finalH = targetHeight
-        val finalW = (finalH * cropAspect).toInt().coerceIn(68, max(targetWidth, 180))
+        val finalH: Int
+        val finalW: Int
+        if (cropAspect > 1.15f) {
+            // Preserve horizontal resolution for wide objects (cars, bikes, weapons, ships)
+            finalW = max(targetWidth, 210)
+            finalH = (finalW / cropAspect).toInt().coerceIn(68, targetHeight)
+        } else {
+            finalH = targetHeight
+            finalW = (finalH * cropAspect).toInt().coerceIn(68, max(targetWidth, 210))
+        }
 
         val cropped = if (srcX0 == 0 && srcY0 == 0 && srcW == bitmap.width && srcH == bitmap.height) {
             bitmap
@@ -85,7 +108,6 @@ object ImageAnalyzer {
         val rawMask = segmentForeground(pixels, w, h)
         keepMainSubjectComponents(rawMask, w, h)
 
-        // Gentle morphological smoothing: fill isolated 1px pinholes without eroding thin fingers
         val mask = BooleanArray(w * h)
         for (y in 0 until h) {
             for (x in 0 until w) {
@@ -103,7 +125,6 @@ object ImageAnalyzer {
         }
         keepMainSubjectComponents(mask, w, h)
 
-        // Tight bounding box + chamfer Euclidean distance transform
         var minX = w; var maxX = 0; var minY = h; var maxY = 0
         val distToEdge = FloatArray(w * h)
         for (y in 0 until h) {
@@ -148,7 +169,6 @@ object ImageAnalyzer {
             }
         }
 
-        // Per-run cylindrical/ellipsoidal radius (in pixels)
         val boxH = max(1, maxY - minY)
         val boxW = max(1, maxX - minX)
         val rawDepth = FloatArray(w * h)
@@ -207,7 +227,6 @@ object ImageAnalyzer {
             }
         }
 
-        // Extract segmented CharacterPalette metadata
         fun sampleZoneColor(yStartFrac: Float, yEndFrac: Float, xStartFrac: Float, xEndFrac: Float, fallback: Int): Int {
             val ys = (minY + (boxH * yStartFrac).toInt()).coerceIn(0, h - 1)
             val ye = (minY + (boxH * yEndFrac).toInt()).coerceIn(ys + 1, h)
@@ -293,12 +312,202 @@ object ImageAnalyzer {
     }
 
     /**
+     * Deterministic fallback subject classification when Gemini AI is unavailable/offline.
+     * Detects non-humanoids cleanly from silhouette aspect ratio & bilateral leg gap.
+     */
+    fun inferLocalHeuristicProfile(analysis: AnalyzedImage, fallbackName: String): AiShapeProfile {
+        val minX = (analysis.fgBoundingBox[0] * analysis.width).toInt().coerceIn(0, analysis.width - 1)
+        val minY = (analysis.fgBoundingBox[1] * analysis.height).toInt().coerceIn(0, analysis.height - 1)
+        val maxX = (analysis.fgBoundingBox[2] * analysis.width).toInt().coerceIn(minX + 1, analysis.width - 1)
+        val maxY = (analysis.fgBoundingBox[3] * analysis.height).toInt().coerceIn(minY + 1, analysis.height - 1)
+        val spanW = (maxX - minX).toFloat()
+        val spanH = (maxY - minY).toFloat()
+        val aspect = spanW / max(1f, spanH)
+
+        // Check if lower half has two split legs around center X
+        val legY0 = minY + (spanH * 0.65f).toInt()
+        val legY1 = minY + (spanH * 0.88f).toInt()
+        val midX = (minX + maxX) / 2
+        var centerGapRows = 0
+        var totalLegRows = 0
+        for (y in legY0..legY1) {
+            var hasL = false; var hasR = false
+            for (x in minX until midX - 1) if (analysis.foregroundMask[y * analysis.width + x]) { hasL = true; break }
+            for (x in (midX + 2)..maxX) if (analysis.foregroundMask[y * analysis.width + x]) { hasR = true; break }
+            if (hasL && hasR) {
+                totalLegRows++
+                if (!analysis.foregroundMask[y * analysis.width + midX]) centerGapRows++
+            }
+        }
+        val looksLikeBiped = aspect < 1.15f && totalLegRows >= 4 && centerGapRows >= (totalLegRows * 0.45f)
+
+        return when {
+            aspect > 1.25f -> AiShapeProfile(
+                subjectType = SubjectType.VEHICLE,
+                crossSectionStyle = CrossSectionStyle.BOX_CHAMFERED,
+                depthToWidthRatio = 0.56f,
+                suggestedName = fallbackName,
+                summaryNote = "Wide horizontal silhouette classified locally as Vehicle / Object.",
+                fromGeminiAi = false
+            )
+            looksLikeBiped -> AiShapeProfile(
+                subjectType = SubjectType.HUMANOID,
+                crossSectionStyle = CrossSectionStyle.ORGANIC_ROUNDED,
+                depthToWidthRatio = 0.72f,
+                suggestedName = fallbackName,
+                summaryNote = "Standing biped silhouette classified locally as Humanoid.",
+                fromGeminiAi = false
+            )
+            else -> AiShapeProfile(
+                subjectType = SubjectType.OBJECT_PROP,
+                crossSectionStyle = CrossSectionStyle.ORGANIC_ROUNDED,
+                depthToWidthRatio = 0.82f,
+                suggestedName = fallbackName,
+                summaryNote = "Unified silhouette classified locally as 3D Object / Prop.",
+                fromGeminiAi = false
+            )
+        }
+    }
+
+    /**
+     * Splits a single Character Sheet / Turnaround Sheet image into separate angle bitmaps.
+     * Uses Gemini AI bounding boxes when present, or falls back to local projection valley + island splitting.
+     */
+    fun splitTurnaroundSheet(
+        sheetBitmap: Bitmap,
+        aiPanels: List<DetectedSheetPanel> = emptyList()
+    ): Map<ViewAngleSlot, Bitmap> {
+        if (aiPanels.size >= 2) {
+            val out = LinkedHashMap<ViewAngleSlot, Bitmap>()
+            aiPanels.forEach { panel ->
+                val x0 = (panel.x0 * sheetBitmap.width).toInt().coerceIn(0, sheetBitmap.width - 2)
+                val y0 = (panel.y0 * sheetBitmap.height).toInt().coerceIn(0, sheetBitmap.height - 2)
+                val x1 = (panel.x1 * sheetBitmap.width).toInt().coerceIn(x0 + 2, sheetBitmap.width)
+                val y1 = (panel.y1 * sheetBitmap.height).toInt().coerceIn(y0 + 2, sheetBitmap.height)
+                if (!out.containsKey(panel.angle)) {
+                    out[panel.angle] = Bitmap.createBitmap(sheetBitmap, x0, y0, x1 - x0, y1 - y0)
+                }
+            }
+            if (out.size >= 2) return out
+        }
+
+        // Local projection valley splitter (works offline for 2, 3, or 4 side-by-side views!)
+        val scanW = 192
+        val scanH = ((192f * sheetBitmap.height) / max(1, sheetBitmap.width)).toInt().coerceIn(64, 192)
+        val scanBmp = sheetBitmap.scale(scanW, scanH)
+        val scanPx = IntArray(scanW * scanH)
+        scanBmp.getPixels(scanPx, 0, scanW, 0, 0, scanW, scanH)
+        if (scanBmp !== sheetBitmap) scanBmp.recycle()
+
+        val mask = segmentForeground(scanPx, scanW, scanH)
+        val regions = findTurnaroundRegions(mask, scanW, scanH)
+        if (regions.size < 2) {
+            return mapOf(ViewAngleSlot.FRONT to sheetBitmap)
+        }
+
+        val sorted = regions.sortedBy { it[0] }.take(4)
+        val slotsOrder = when (sorted.size) {
+            2 -> listOf(ViewAngleSlot.FRONT, ViewAngleSlot.BACK)
+            3 -> listOf(ViewAngleSlot.FRONT, ViewAngleSlot.RIGHT_SIDE, ViewAngleSlot.BACK)
+            else -> listOf(ViewAngleSlot.FRONT, ViewAngleSlot.RIGHT_SIDE, ViewAngleSlot.BACK, ViewAngleSlot.LEFT_SIDE)
+        }
+
+        val result = LinkedHashMap<ViewAngleSlot, Bitmap>()
+        sorted.forEachIndexed { idx, box ->
+            val padX = max(2, ((box[2] - box[0]) * 0.08f).toInt())
+            val padY = max(2, ((box[3] - box[1]) * 0.06f).toInt())
+            val rx0 = (((box[0] - padX).coerceAtLeast(0).toFloat() / scanW) * sheetBitmap.width).toInt().coerceIn(0, sheetBitmap.width - 2)
+            val ry0 = (((box[1] - padY).coerceAtLeast(0).toFloat() / scanH) * sheetBitmap.height).toInt().coerceIn(0, sheetBitmap.height - 2)
+            val rx1 = (((box[2] + padX + 1).coerceAtMost(scanW).toFloat() / scanW) * sheetBitmap.width).toInt().coerceIn(rx0 + 2, sheetBitmap.width)
+            val ry1 = (((box[3] + padY + 1).coerceAtMost(scanH).toFloat() / scanH) * sheetBitmap.height).toInt().coerceIn(ry0 + 2, sheetBitmap.height)
+            result[slotsOrder[idx]] = Bitmap.createBitmap(sheetBitmap, rx0, ry0, rx1 - rx0, ry1 - ry0)
+        }
+        return result
+    }
+
+    /**
+     * Pure-Kotlin turnaround column/island splitter testable directly on JVM.
+     * Returns list of [minX, minY, maxX, maxY] in scan coordinates.
+     */
+    fun findTurnaroundRegions(mask: BooleanArray, w: Int, h: Int): List<IntArray> {
+        val colCount = IntArray(w)
+        var totalFg = 0
+        for (x in 0 until w) {
+            var c = 0
+            for (y in 0 until h) {
+                if (mask[y * w + x]) c++
+            }
+            colCount[x] = c
+            totalFg += c
+        }
+        if (totalFg < 16) return emptyList()
+
+        // Columns with <= 1% height active are gaps between character sheet views
+        val minColThreshold = max(1, (h * 0.015f).toInt())
+        val spans = ArrayList<IntRange>()
+        var inSpan = false
+        var startX = 0
+        for (x in 0 until w) {
+            val active = colCount[x] > minColThreshold
+            if (active && !inSpan) {
+                inSpan = true
+                startX = x
+            } else if (!active && inSpan) {
+                if (x - startX >= max(6, w / 22)) {
+                    spans.add(startX until x)
+                }
+                inSpan = false
+            }
+        }
+        if (inSpan && w - startX >= max(6, w / 22)) {
+            spans.add(startX until w)
+        }
+
+        // Merge tiny adjacent gaps (e.g. gap between outstretched hand and torso if under 2.5% width)
+        val merged = ArrayList<IntRange>()
+        val minGapPx = max(3, (w * 0.025f).toInt())
+        for (s in spans) {
+            if (merged.isEmpty()) {
+                merged.add(s)
+            } else {
+                val prev = merged.last()
+                if (s.first - prev.last - 1 < minGapPx) {
+                    merged[merged.lastIndex] = prev.first..s.last
+                } else {
+                    merged.add(s)
+                }
+            }
+        }
+
+        val regions = ArrayList<IntArray>()
+        for (range in merged) {
+            var minX = range.last; var maxX = range.first
+            var minY = h; var maxY = 0
+            var fgInSpan = 0
+            for (y in 0 until h) {
+                for (x in range) {
+                    if (mask[y * w + x]) {
+                        fgInSpan++
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                }
+            }
+            if (fgInSpan >= totalFg * 0.06f && maxX > minX && maxY > minY) {
+                regions.add(intArrayOf(minX, minY, maxX, maxY))
+            }
+        }
+        return regions
+    }
+
+    /**
      * Gradient-proof, edge-barrier foreground cutout:
      * 1) Handles alpha-cutout PNGs directly.
-     * 2) Models studio vertical/horizontal lighting gradients per-row from side strips (so lighter center
-     *    backdrops behind legs/armpits are STILL cleanly flood-filled!).
-     * 3) Uses Sobel edge barriers so rim-lit character edges don't get eaten by flood-fill.
-     * 4) Removes enclosed background pockets (e.g. hands-on-hips or touching ankles).
+     * 2) Models studio vertical/horizontal lighting gradients per-row from side strips.
+     * 3) Uses Sobel edge barriers so rim-lit object edges don't get eaten by flood-fill.
+     * 4) Removes enclosed background pockets (e.g., car windows, wheel arches, arms-on-hips).
      */
     private fun segmentForeground(pixels: IntArray, w: Int, h: Int): BooleanArray {
         var transparentBorderCount = 0
@@ -318,7 +527,6 @@ object ImageAnalyzer {
             return rawMask
         }
 
-        // Per-row left & right backdrop samples to cancel vertical/radial studio gradients
         val rowBgLR = IntArray(h)
         val rowBgRR = IntArray(h)
         val rowBgLG = IntArray(h)
@@ -339,7 +547,6 @@ object ImageAnalyzer {
             rowBgRR[y] = rr / stripW; rowBgRG[y] = rg / stripW; rowBgRB[y] = rb / stripW
         }
 
-        // Fallback to opposite side if one edge pixel happens to touch a fingertip or cape
         val medL = rowBgLR.sorted()[h / 2]
         val medG = rowBgLG.sorted()[h / 2]
         val medB = rowBgLB.sorted()[h / 2]
@@ -356,25 +563,17 @@ object ImageAnalyzer {
             }
         }
 
-        // Estimate background noise/texture level along borders
         var stepNoiseSum = 0.0
         var stepNoiseCnt = 0
         for (y in 1 until h - 1) {
-            stepNoiseSum += colorDist(
-                pixels[y * w + 1],
-                rowBgLR[y - 1], rowBgLG[y - 1], rowBgLB[y - 1]
-            )
-            stepNoiseSum += colorDist(
-                pixels[y * w + (w - 2)],
-                rowBgRR[y - 1], rowBgRG[y - 1], rowBgRB[y - 1]
-            )
+            stepNoiseSum += colorDist(pixels[y * w + 1], rowBgLR[y - 1], rowBgLG[y - 1], rowBgLB[y - 1])
+            stepNoiseSum += colorDist(pixels[y * w + (w - 2)], rowBgRR[y - 1], rowBgRG[y - 1], rowBgRB[y - 1])
             stepNoiseCnt += 2
         }
         val borderNoise = stepNoiseSum / max(1, stepNoiseCnt)
         val localBgThresh = max(17.0, min(58.0, borderNoise * 2.6 + 17.0))
         val stepThresh = max(12.0, min(38.0, borderNoise * 2.0 + 11.0))
 
-        // Color gradient magnitude (edge barrier)
         val edgeMag = FloatArray(w * h)
         for (y in 1 until h - 1) {
             for (x in 1 until w - 1) {
@@ -401,12 +600,10 @@ object ImageAnalyzer {
             return colorDist(pixels[y * w + x], er, eg, eb)
         }
 
-        // Studio halo boost: slightly tolerate center glow (radial studio spotlight) if smooth & low edge
         fun isBackdropSmooth(x: Int, y: Int): Boolean {
             val idx = y * w + x
             val d = localBgDist(x, y)
             if (d <= localBgThresh) return true
-            // Center radial studio glow tolerance (up to ~38 RGB units if flat/smooth gradient)
             val cxDist = abs(x - w * 0.5f) / (w * 0.5f)
             val spotlightBoost = (1f - cxDist).coerceIn(0f, 1f) * 20.0
             return d <= localBgThresh + spotlightBoost && edgeMag[idx] <= edgeBarrier * 0.55f
@@ -470,7 +667,6 @@ object ImageAnalyzer {
             }
         }
 
-        // Remove enclosed background pockets (e.g., triangle under bent arm or between touching ankles)
         val visitedPocket = BooleanArray(w * h)
         val pocketQueue = IntArray(w * h)
         for (y in 1 until h - 1) {
@@ -510,7 +706,6 @@ object ImageAnalyzer {
                     }
                 }
 
-                // Only clear pocket if genuinely large flat backdrop-colored gap
                 if (pTail >= 20 && !touchesStrongEdge && (distSum / pTail) <= localBgThresh * 0.85) {
                     for (k in 0 until pTail) {
                         isBg[pocketQueue[k]] = true
@@ -539,9 +734,6 @@ object ImageAnalyzer {
         return rawMask
     }
 
-    /**
-     * Uses 8-connectivity to keep the main character silhouette and discard floating sparks/dust.
-     */
     private fun keepMainSubjectComponents(mask: BooleanArray, w: Int, h: Int) {
         val label = IntArray(w * h)
         val queue = IntArray(w * h)

@@ -73,6 +73,7 @@ class GlCharacterRenderer {
     @Volatile var cameraYawDeg: Float = 28f
     @Volatile var cameraPitchDeg: Float = 14f
     @Volatile var cameraDistance: Float = 3.35f
+    private var unifiedCenterY: Float = 0.72f
 
     private var lastNanoTime = System.nanoTime()
     private var accumulatedAnimTimeSec = 0f
@@ -210,9 +211,10 @@ class GlCharacterRenderer {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
         drawBackdropQuad(backdrop)
 
+        val ch = character
         val yawRad = Math.toRadians(yawDeg.toDouble()).toFloat()
         val pitchRad = Math.toRadians(pitchDeg.coerceIn(-35f, 70f).toDouble()).toFloat()
-        val targetY = 0.88f
+        val targetY = if (ch != null && !ch.isArticulatedRig) unifiedCenterY.coerceIn(0.32f, 0.90f) else 0.88f
         val eyeX = distance * cos(pitchRad) * sin(yawRad)
         val eyeY = targetY + distance * sin(pitchRad)
         val eyeZ = distance * cos(pitchRad) * cos(yawRad)
@@ -228,7 +230,7 @@ class GlCharacterRenderer {
             drawStageGrid(backdrop)
         }
 
-        val ch = character ?: return
+        if (ch == null) return
         ensureCharacterBuffers(ch)
 
         val pose = PoseEvaluator.evaluate(animationId, tNorm)
@@ -327,15 +329,16 @@ class GlCharacterRenderer {
     }
 
     private fun drawUnifiedMesh(ch: RiggedCharacter, pose: SkeletonPose, wireframe: Boolean) {
+        val pivotY = unifiedCenterY.coerceIn(0.18f, 1.0f)
         val root = FloatArray(16)
         Matrix.setIdentityM(root, 0)
         Matrix.translateM(root, 0, pose.pelvisOffsetX, pose.pelvisOffsetY.coerceAtLeast(-0.15f), pose.pelvisOffsetZ)
-        val squashY = (1f + pose.pelvisOffsetY * 0.25f).coerceIn(0.84f, 1.16f)
+        val squashY = (1f + pose.pelvisOffsetY * 0.14f).coerceIn(0.90f, 1.12f)
         val squashXZ = 1f / kotlin.math.sqrt(squashY)
-        Matrix.translateM(root, 0, 0f, 0.85f, 0f)
-        applyEuler(root, pose.pelvisRotX + pose.spineRotX * 0.6f, pose.pelvisRotY + pose.chestRotY * 0.5f, pose.pelvisRotZ + pose.spineRotZ * 0.6f)
+        Matrix.translateM(root, 0, 0f, pivotY, 0f)
+        applyEuler(root, pose.pelvisRotX + pose.spineRotX * 0.5f, pose.pelvisRotY + pose.chestRotY * 0.4f, pose.pelvisRotZ + pose.spineRotZ * 0.5f)
         Matrix.scaleM(root, 0, squashXZ, squashY, squashXZ)
-        Matrix.translateM(root, 0, 0f, -0.85f, 0f)
+        Matrix.translateM(root, 0, 0f, -pivotY, 0f)
         drawPart(RigPartId.FULL_MESH_BODY, root, wireframe)
     }
 
@@ -510,7 +513,18 @@ class GlCharacterRenderer {
         if (cachedCharId == ch.id) return
         cachedCharId = ch.id
         partBuffers.clear()
+        var minY = Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
         ch.parts.forEach { (id, mesh) ->
+            if (id == RigPartId.FULL_MESH_BODY) {
+                var i = 1
+                while (i < mesh.positions.size) {
+                    val y = mesh.positions[i]
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    i += 3
+                }
+            }
             partBuffers[id] = PartBuffers(
                 posBuf = toFloatBuffer(mesh.positions),
                 normBuf = toFloatBuffer(mesh.normals),
@@ -518,6 +532,7 @@ class GlCharacterRenderer {
                 vertexCount = mesh.vertexCount
             )
         }
+        unifiedCenterY = if (minY < maxY) ((minY + maxY) * 0.5f) else 0.72f
     }
 
     private fun buildStageGeometry() {

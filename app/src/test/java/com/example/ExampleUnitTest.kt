@@ -326,4 +326,136 @@ class ExampleUnitTest {
             assertTrue("$engineId front vertices must have outward +Z normals", frontCount > 0 && frontDotSum / frontCount > 0.3f)
         }
     }
+
+    @Test
+    fun universal_vehicle_object_and_multiview_hull_preserve_angles_and_colors() {
+        fun makeSolidBoxAnalysis(
+            w: Int,
+            h: Int,
+            x0: Int,
+            x1: Int,
+            y0: Int,
+            y1: Int,
+            color: Int
+        ): com.example.engine.AnalyzedImage {
+            val pixels = IntArray(w * h) { color }
+            val mask = BooleanArray(w * h)
+            val depth = FloatArray(w * h)
+            for (y in y0..y1) {
+                for (x in x0..x1) {
+                    mask[y * w + x] = true
+                    depth[y * w + x] = (x1 - x0) * 0.35f
+                }
+            }
+            return com.example.engine.AnalyzedImage(
+                width = w,
+                height = h,
+                pixels = pixels,
+                foregroundMask = mask,
+                depthMap = depth,
+                palette = CharacterPalette(color, color, color, color, color, color, color, color, color, color),
+                fgBoundingBox = floatArrayOf(x0.toFloat() / w, y0.toFloat() / h, x1.toFloat() / w, y1.toFloat() / h),
+                depthUnitIsPixelRadius = true
+            )
+        }
+
+        // 1. Wide Sports Car single-view reconstruction must stay non-humanoid & wide
+        val carFront = makeSolidBoxAnalysis(120, 64, 10, 110, 16, 52, 0xFFE53935.toInt())
+        val carProfile = com.example.model.AiShapeProfile(
+            subjectType = com.example.model.SubjectType.VEHICLE,
+            crossSectionStyle = com.example.model.CrossSectionStyle.BOX_CHAMFERED,
+            depthToWidthRatio = 0.58f,
+            suggestedName = "Sports Car",
+            summaryNote = "Low-slung wide sports car body"
+        )
+        val carResult = com.example.engine.Universal3DReconstructor.generateUniversal(
+            engineId = "autorig_humanoid",
+            engineName = "PhotoSculpt Rig 3D",
+            characterName = "Sports Car",
+            multiViewSet = com.example.engine.MultiViewAnalyzedSet(
+                views = mapOf(com.example.model.ViewAngleSlot.FRONT to carFront),
+                primaryFront = carFront,
+                aiProfile = carProfile
+            ),
+            style = BodyStyle.HEROIC,
+            depthScale = 1.0f
+        )
+        assertEquals(com.example.model.SubjectType.VEHICLE, carResult.subjectType)
+        assertEquals(false, carResult.isArticulatedRig)
+        assertTrue(carResult.parts.containsKey(RigPartId.FULL_MESH_BODY))
+        val carMesh = carResult.parts[RigPartId.FULL_MESH_BODY]!!
+        var maxX = 0f; var maxY = 0f
+        for (i in 0 until carMesh.vertexCount) {
+            val ax = kotlin.math.abs(carMesh.positions[i * 3])
+            val ay = carMesh.positions[i * 3 + 1]
+            if (ax > maxX) maxX = ax
+            if (ay > maxY) maxY = ay
+        }
+        assertTrue("Car mesh should remain wider than tall", maxX * 2f > maxY)
+        assertTrue(MeshParsers.exportCharacterToGlb(carResult).size > 200)
+
+        // 2. Multi-View 3-angle Visual Hull projects distinct Front (Red), Right (Blue), Back (Green) colors
+        val redFront = makeSolidBoxAnalysis(64, 80, 16, 48, 10, 70, 0xFFFF1111.toInt())
+        val blueRight = makeSolidBoxAnalysis(64, 80, 18, 46, 10, 70, 0xFF1111FF.toInt())
+        val greenBack = makeSolidBoxAnalysis(64, 80, 16, 48, 10, 70, 0xFF11FF11.toInt())
+        val hullMesh = com.example.engine.Universal3DReconstructor.buildMultiViewSurfaceMesh(
+            views = mapOf(
+                com.example.model.ViewAngleSlot.FRONT to redFront,
+                com.example.model.ViewAngleSlot.RIGHT_SIDE to blueRight,
+                com.example.model.ViewAngleSlot.BACK to greenBack
+            ),
+            profile = carProfile.copy(subjectType = com.example.model.SubjectType.OBJECT_PROP),
+            depthScale = 1.0f,
+            gridRes = 26,
+            smoothPasses = 2
+        )
+        assertTrue(hullMesh.vertexCount > 100)
+        var frontRedDom = 0; var backGreenDom = 0; var rightBlueDom = 0
+        for (i in 0 until hullMesh.vertexCount) {
+            val nz = hullMesh.normals[i * 3 + 2]
+            val nx = hullMesh.normals[i * 3]
+            val r = hullMesh.colors[i * 3]
+            val g = hullMesh.colors[i * 3 + 1]
+            val b = hullMesh.colors[i * 3 + 2]
+            if (nz > 0.7f && r > g && r > b) frontRedDom++
+            if (nz < -0.7f && g > r && g > b) backGreenDom++
+            if (nx > 0.7f && b > r && b > g) rightBlueDom++
+        }
+        assertTrue("Front (+Z) faces must sample Front red view", frontRedDom > 10)
+        assertTrue("Back (-Z) faces must sample Back green view", backGreenDom > 10)
+        assertTrue("Right (+X) faces must sample Right Side blue view", rightBlueDom > 10)
+    }
+
+    @Test
+    fun turnaround_sheet_splitter_and_object_showcase_moves_work() {
+        val w = 180
+        val h = 90
+        val mask = BooleanArray(w * h)
+        fun addPanel(x0: Int, x1: Int) {
+            for (y in 12..78) {
+                for (x in x0..x1) mask[y * w + x] = true
+            }
+        }
+        addPanel(10, 46)
+        addPanel(72, 108)
+        addPanel(134, 170)
+
+        val regions = com.example.engine.ImageAnalyzer.findTurnaroundRegions(mask, w, h)
+        assertEquals(3, regions.size)
+        assertTrue(regions[0][2] < regions[1][0])
+        assertTrue(regions[1][2] < regions[2][0])
+
+        val showcase = AnimationLibrary.filterForSubject(
+            isArticulatedHumanoid = false,
+            category = com.example.model.AnimationCategory.ALL,
+            query = ""
+        )
+        assertEquals(AnimationLibrary.objectShowcaseMoves.size, showcase.size)
+        showcase.forEach { anim ->
+            val p0 = PoseEvaluator.evaluate(anim.id, 0.25f)
+            assertTrue(p0.pelvisOffsetY.isFinite())
+            assertTrue(p0.pelvisRotY.isFinite())
+            assertTrue(p0.pelvisRotX.isFinite())
+        }
+    }
 }

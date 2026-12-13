@@ -67,10 +67,24 @@ object AnimationLibrary {
         CharacterAnimation("cine_lookback", "Dramatic Look-Back", AnimationCategory.CINEMATIC, 2.8f, "TRAILER", "Slow heroic turn over the shoulder into a commanding final freeze.")
     )
 
-    fun filter(category: AnimationCategory, query: String): List<CharacterAnimation> {
+    val objectShowcaseMoves: List<CharacterAnimation> = listOf(
+        CharacterAnimation("obj_turntable", "360° Turntable", AnimationCategory.CINEMATIC, 4.0f, "SHOWROOM", "Smooth continuous 360° turntable spin to inspect Front, Side, and Back."),
+        CharacterAnimation("obj_cruise", "Showroom Cruise", AnimationCategory.CINEMATIC, 2.2f, "DRIVE", "Subtle engine suspension bounce and dynamic cornering lean."),
+        CharacterAnimation("obj_hover", "Anti-Gravity Hover", AnimationCategory.CINEMATIC, 2.8f, "FLOAT", "Weightless levitation drift with gentle pitch and roll banking."),
+        CharacterAnimation("obj_hero_tilt", "Hero Angle Sweep", AnimationCategory.CINEMATIC, 2.6f, "CINEMA", "Sweeping ±55° presentation pan with crisp display tilt."),
+        CharacterAnimation("obj_bounce", "Pop & Spin", AnimationCategory.EMOTES, 1.8f, "FX", "Playful elastic hop with crisp 360° showcase twist."),
+        CharacterAnimation("obj_inspect", "All-Angle Inspect", AnimationCategory.CINEMATIC, 3.4f, "INSPECT", "Tilted full-orbit showcase revealing top, side, and back details.")
+    )
+
+    fun filterForSubject(
+        isArticulatedHumanoid: Boolean,
+        category: AnimationCategory,
+        query: String
+    ): List<CharacterAnimation> {
+        val pool = if (isArticulatedHumanoid) all else objectShowcaseMoves
         val q = query.trim().lowercase()
-        return all.filter { anim ->
-            val catOk = category == AnimationCategory.ALL || anim.category == category
+        return pool.filter { anim ->
+            val catOk = !isArticulatedHumanoid || category == AnimationCategory.ALL || anim.category == category
             val qOk = q.isEmpty() ||
                 anim.name.lowercase().contains(q) ||
                 anim.tag.lowercase().contains(q) ||
@@ -79,6 +93,11 @@ object AnimationLibrary {
         }
     }
 
+    fun filter(category: AnimationCategory, query: String): List<CharacterAnimation> =
+        filterForSubject(true, category, query)
+
     fun findById(id: String): CharacterAnimation =
-        all.firstOrNull { it.id == id } ?: all.first()
+        all.firstOrNull { it.id == id }
+            ?: objectShowcaseMoves.firstOrNull { it.id == id }
+            ?: all.first()
 }

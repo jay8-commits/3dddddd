@@ -24,7 +24,8 @@ object OnDevice3DGenerator {
         analysis: AnalyzedImage,
         style: BodyStyle,
         depthScale: Float,
-        sourceNote: String = "Volumetric 3D reconstructed from photo on-device"
+        sourceNote: String = "Volumetric 3D reconstructed from photo on-device",
+        aiProfile: com.example.model.AiShapeProfile? = null
     ): RiggedCharacter {
         val start = System.currentTimeMillis()
         val space = createPhotoSpace(analysis, style, depthScale)
@@ -63,7 +64,11 @@ object OnDevice3DGenerator {
             bodyStyle = style,
             generationMs = elapsed,
             partPivots = if (engineId == "depth_relief_3d") emptyMap() else seg.pivots,
-            armRestOutwardDeg = if (engineId == "depth_relief_3d") 0f else seg.armRestOutwardDeg
+            armRestOutwardDeg = if (engineId == "depth_relief_3d") 0f else seg.armRestOutwardDeg,
+            subjectType = aiProfile?.subjectType ?: com.example.model.SubjectType.HUMANOID,
+            reconstructionSource = com.example.model.ReconstructionSource.SINGLE_VIEW_SCULPT,
+            viewAngleCount = 1,
+            aiSummaryNote = aiProfile?.summaryNote.orEmpty()
         )
     }
 

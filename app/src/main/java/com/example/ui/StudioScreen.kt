@@ -227,8 +227,11 @@ private fun ViewportStage(
                         style = MaterialTheme.typography.titleSmall,
                         color = Color.White
                     )
+                    val hudSubtitle = state.character?.let { ch ->
+                        "${ch.subjectType.label} • ${ch.reconstructionSource.label} (${ch.viewAngleCount}-view)"
+                    } ?: "Drag to rotate • Pinch to zoom"
                     Text(
-                        text = "Drag to rotate • Pinch to zoom",
+                        text = hudSubtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White.copy(alpha = 0.78f)
                     )
@@ -338,13 +341,18 @@ private fun StudioDeckContent(
         when (state.activeTab) {
             StudioTab.FORGE -> ForgePanel(
                 state = state,
+                onSetInputMode = viewModel::setInputMode,
                 onPickPhoto = viewModel::selectUserPhoto,
+                onUploadSheet = viewModel::uploadTurnaroundSheet,
+                onPickAnglePhoto = viewModel::selectAnglePhoto,
+                onRemoveAnglePhoto = viewModel::removeAnglePhoto,
                 onSelectSample = viewModel::selectStarterSample,
+                onSetSubjectOverride = viewModel::setSubjectOverride,
                 onSelectEngine = viewModel::selectEngine,
                 onSelectEngineFilter = viewModel::setEngineFilter,
                 onSelectBodyStyle = viewModel::setBodyStyle,
                 onDepthScaleChange = viewModel::setDepthScale,
-                onGenerate3D = viewModel::generate3DCharacter,
+                onGenerate3D = { viewModel.generate3DCharacter() },
                 onGoToMoves = { viewModel.setTab(StudioTab.MOVES) },
                 onOpenCloudSettings = onOpenCloudSettings
             )
