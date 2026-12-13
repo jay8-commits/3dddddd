@@ -32,23 +32,39 @@ object OnDevice3DGenerator {
         val seg = segmentPhotoAnatomy(analysis, space)
 
         val parts = when (engineId) {
-            "depth_relief_3d" -> buildPhotoMeshUnified(analysis, space, seg)
-            "voxel_craft_3d" -> buildPhotoVoxelRig(analysis, space, seg)
-            "facet_lowpoly_3d" -> buildVolumetricLoftedRig(
+            "depth_relief_3d" -> buildSilhouetteSurfaceRig(
                 analysis = analysis,
                 space = space,
                 seg = seg,
-                radialSegs = 8,
-                rowStep = 3,
-                smoothShading = false
+                nx = 54,
+                ny = 68,
+                nz = 26,
+                smoothPasses = 3,
+                flatShading = false,
+                unifiedBody = true
             )
-            else -> buildVolumetricLoftedRig(
+            "voxel_craft_3d" -> buildPhotoVoxelRig(analysis, space, seg)
+            "facet_lowpoly_3d" -> buildSilhouetteSurfaceRig(
                 analysis = analysis,
                 space = space,
                 seg = seg,
-                radialSegs = 20,
-                rowStep = 2,
-                smoothShading = true
+                nx = 32,
+                ny = 40,
+                nz = 18,
+                smoothPasses = 0,
+                flatShading = true,
+                unifiedBody = false
+            )
+            else -> buildSilhouetteSurfaceRig(
+                analysis = analysis,
+                space = space,
+                seg = seg,
+                nx = 54,
+                ny = 68,
+                nz = 26,
+                smoothPasses = 3,
+                flatShading = false,
+                unifiedBody = false
             )
         }
         val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(12L)
@@ -362,16 +378,21 @@ object OnDevice3DGenerator {
         val torsoHalfW = if (separatedTorsoWidths.isNotEmpty()) {
             separatedTorsoWidths.sorted()[separatedTorsoWidths.size / 2]
         } else {
-            min(space.spanX * 0.20f, neckHalfW * 2.4f)
+            min(space.spanX * 0.28f, neckHalfW * 2.4f)
         }
         if (armpitY < 0) armpitY = minY + (spanY * 0.34f).toInt()
 
-        // Auto-detect crotch Y (first row in vNorm 0.43..0.66 with two symmetric inner leg runs)
+        // True narrow-neck humanoids vs boxy/compact mascots (e.g. SpongeBob, Chibi, Kirby)
+        val hasClearNeck = bestNeckWidth < Int.MAX_VALUE &&
+            neckHalfW < torsoHalfW * 0.68f &&
+            spanY > space.spanX * 0.85f
+
+        // Auto-detect crotch Y (first row in vNorm 0.43..0.78 with two symmetric inner leg runs)
         var crotchY = minY + (spanY * 0.52f).toInt()
-        for (y in (minY + (spanY * 0.43f).toInt())..(minY + (spanY * 0.66f).toInt())) {
+        for (y in (minY + (spanY * 0.43f).toInt())..(minY + (spanY * 0.78f).toInt())) {
             val runs = rowRuns.getOrNull(y) ?: continue
-            val hasLeftLeg = runs.any { it.endX < spineCenterX - 1f && it.width >= 3 }
-            val hasRightLeg = runs.any { it.startX > spineCenterX + 1f && it.width >= 3 }
+            val hasLeftLeg = runs.any { it.endX < spineCenterX - 1f && it.width >= 2 }
+            val hasRightLeg = runs.any { it.startX > spineCenterX + 1f && it.width >= 2 }
             if (hasLeftLeg && hasRightLeg) {
                 val innerRuns = runs.filter { abs(it.midX - spineCenterX) < torsoHalfW * 1.55f }
                 if (innerRuns.size >= 2) {
@@ -398,7 +419,7 @@ object OnDevice3DGenerator {
                 for (x in run.startX..run.endX) {
                     val idx = y * w + x
                     val part = when {
-                        y <= neckY -> RigPartId.HEAD
+                        hasClearNeck && y <= neckY -> RigPartId.HEAD
                         y >= crotchY -> {
                             val isLeftLeg = if (runs.size >= 2) run.midX >= spineCenterX else x >= spineCenterX
                             val legFrac = ((y - crotchY).toFloat() / max(1, maxY - crotchY)).coerceIn(0f, 1f)
@@ -419,8 +440,8 @@ object OnDevice3DGenerator {
                         }
                         else -> {
                             val dxFromSpine = x - spineCenterX
-                            val inShoulderBridge = y in shoulderTopY..(armpitY + 4) && abs(dxFromSpine) > shoulderCutHalfW
-                            val inAttachedArm = runs.size == 1 && y > shoulderTopY && y < crotchY && abs(dxFromSpine) > torsoHalfW * 1.12f
+                            val inShoulderBridge = hasClearNeck && y in shoulderTopY..(armpitY + 4) && abs(dxFromSpine) > shoulderCutHalfW
+                            val inAttachedArm = runs.size == 1 && y > shoulderTopY && y < crotchY && abs(dxFromSpine) > torsoHalfW * 1.16f
                             if (inShoulderBridge || inAttachedArm) {
                                 if (dxFromSpine > 0f) {
                                     armLCoords.add(x to y)
@@ -429,6 +450,9 @@ object OnDevice3DGenerator {
                                     armRCoords.add(x to y)
                                     RigPartId.UPPER_ARM_R
                                 }
+                            } else if (!hasClearNeck) {
+                                // Keep mascot/boxy body unified in TORSO so it never splits into spinning pancakes
+                                RigPartId.TORSO
                             } else {
                                 val torsoFrac = ((y - neckY).toFloat() / max(1, crotchY - neckY)).coerceIn(0f, 1f)
                                 when {
@@ -545,13 +569,27 @@ object OnDevice3DGenerator {
         val lt = space.style.limbThickness
         val pivots = HashMap<RigPartId, FloatArray>()
 
-        val pelvisX = cx(RigPartId.PELVIS, 0f)
-        val pelvisY = ((minWy[RigPartId.PELVIS] ?: 0.72f) + (maxWy[RigPartId.PELVIS] ?: 0.85f)) * 0.5f
+        val torsoCx = cx(RigPartId.TORSO, 0f)
+        val torsoBotY = botY(RigPartId.TORSO, 0.85f)
+        val torsoTopY = topY(RigPartId.TORSO, 1.45f)
+        val armMidY = when {
+            armLCoords.isNotEmpty() && armRCoords.isNotEmpty() -> (armLAxis[1] + armRAxis[1]) * 0.5f
+            armLCoords.isNotEmpty() -> armLAxis[1]
+            armRCoords.isNotEmpty() -> armRAxis[1]
+            else -> torsoBotY + (torsoTopY - torsoBotY) * 0.52f
+        }
+
+        val pelvisX = cx(RigPartId.PELVIS, torsoCx)
+        val pelvisY = if (minWy.containsKey(RigPartId.PELVIS)) {
+            ((minWy[RigPartId.PELVIS] ?: torsoBotY) + (maxWy[RigPartId.PELVIS] ?: torsoBotY)) * 0.5f
+        } else {
+            torsoBotY
+        }
         pivots[RigPartId.PELVIS] = floatArrayOf(pelvisX, pelvisY, 0f)
-        pivots[RigPartId.TORSO] = floatArrayOf(cx(RigPartId.TORSO, 0f), botY(RigPartId.TORSO, 0.85f), 0f)
-        pivots[RigPartId.CHEST] = floatArrayOf(cx(RigPartId.CHEST, 0f), botY(RigPartId.CHEST, 1.05f), 0f)
+        pivots[RigPartId.TORSO] = floatArrayOf(torsoCx, torsoBotY, 0f)
+        pivots[RigPartId.CHEST] = floatArrayOf(cx(RigPartId.CHEST, torsoCx), botY(RigPartId.CHEST, armMidY), 0f)
         pivots[RigPartId.ACCESSORY_BACK] = pivots[RigPartId.CHEST]!!
-        pivots[RigPartId.HEAD] = floatArrayOf(cx(RigPartId.HEAD, 0f), botY(RigPartId.HEAD, 1.32f), 0f)
+        pivots[RigPartId.HEAD] = floatArrayOf(cx(RigPartId.HEAD, torsoCx), botY(RigPartId.HEAD, torsoTopY), 0f)
 
         // Proximal shoulder / elbow / wrist pivots aligned with arm axis
         val shLX = if (armLCoords.isNotEmpty()) armLAxis[0] else (0.22f * ss)
@@ -622,13 +660,306 @@ object OnDevice3DGenerator {
         val pxY: Int
     )
 
-    private fun buildVolumetricLoftedRig(
+    /**
+     * Silhouette-True 3D Volumetric Surface-Net Rig Builder:
+     * Preserves 100% of the uploaded character/mascot silhouette (head, eyes, boxy body, spiky hair, thin legs/shoes)
+     * using distance-field Z inflation + Taubin-smoothed Surface Net + clean anatomy bone partitioning,
+     * completely avoiding the "stacked cylindrical pancakes" artifacts of horizontal slice lofting.
+     */
+    private fun buildSilhouetteSurfaceRig(
         analysis: AnalyzedImage,
         space: PhotoSpace,
         seg: PhotoSegmentation,
-        radialSegs: Int,
-        rowStep: Int,
-        smoothShading: Boolean
+        nx: Int,
+        ny: Int,
+        nz: Int,
+        smoothPasses: Int,
+        flatShading: Boolean,
+        unifiedBody: Boolean
+    ): Map<RigPartId, MeshData> {
+        val w = analysis.width
+        val h = analysis.height
+        val mask = analysis.foregroundMask
+
+        val worldW = space.spanX * space.scale
+        val worldH = space.spanY * space.scale
+        val maxHalfZ = 0.25f * space.zAmp
+        val worldD = maxHalfZ * 2f
+
+        val solid = BooleanArray(nx * ny * nz)
+        fun vIdx(x: Int, y: Int, z: Int): Int = (y * nz + z) * nx + x
+
+        val radX = max(1, ((space.spanX / max(1f, (nx - 2).toFloat())) * 0.55f).toInt())
+        val radY = max(1, ((space.spanY / max(1f, (ny - 2).toFloat())) * 0.55f).toInt())
+        val zStepWorld = worldD / max(1f, (nz - 2).toFloat())
+
+        // Populate 3D voxel grid with footprint-aware foreground coverage (keeps thin arms/legs intact!)
+        for (iy in 1 until ny - 1) {
+            val vFromTop = 1f - (iy - 1f) / max(1f, (ny - 3).toFloat())
+            val pyCenter = (space.minY + vFromTop * space.spanY).toInt().coerceIn(space.minY, space.maxY)
+            for (ix in 1 until nx - 1) {
+                val uX = (ix - 1f) / max(1f, (nx - 3).toFloat())
+                val pxCenter = (space.minX + uX * space.spanX).toInt().coerceIn(space.minX, space.maxX)
+
+                var hit = false
+                var bestDist = 0f
+                var bestPart = RigPartId.TORSO
+
+                if (mask[pyCenter * w + pxCenter]) {
+                    hit = true
+                    bestDist = analysis.depthMap[pyCenter * w + pxCenter]
+                    bestPart = seg.partGrid[pyCenter * w + pxCenter]
+                } else {
+                    for (dy in -radY..radY) {
+                        val yy = (pyCenter + dy).coerceIn(space.minY, space.maxY)
+                        for (dx in -radX..radX) {
+                            val xx = (pxCenter + dx).coerceIn(space.minX, space.maxX)
+                            val idx = yy * w + xx
+                            if (mask[idx]) {
+                                hit = true
+                                val d = analysis.depthMap[idx]
+                                if (d >= bestDist) {
+                                    bestDist = d
+                                    bestPart = seg.partGrid[idx]
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!hit) continue
+
+                val rawZ = if (analysis.depthUnitIsPixelRadius) {
+                    bestDist * space.scale * space.worldDepthScale()
+                } else {
+                    bestDist * 0.35f * space.worldDepthScale()
+                }
+                val partCapZ = when (bestPart) {
+                    RigPartId.FOOT_L, RigPartId.FOOT_R -> 0.14f * space.zAmp
+                    RigPartId.HEAD -> 0.25f * space.zAmp
+                    else -> 0.23f * space.zAmp
+                }
+                val halfZ = max(zStepWorld * 0.90f, partCapZ * (rawZ / (rawZ + partCapZ * 0.50f)))
+
+                for (iz in 1 until nz - 1) {
+                    val zCenter = ((iz - 1f) / max(1f, (nz - 3).toFloat()) - 0.5f) * worldD
+                    if (abs(zCenter) <= halfZ) {
+                        solid[vIdx(ix, iy, iz)] = true
+                    }
+                }
+            }
+        }
+
+        // Extract dual Surface-Net quads with verified right-hand-rule outward winding
+        val cellVertIdx = IntArray(nx * ny * nz) { -1 }
+        val vertX = ArrayList<Float>(4096)
+        val vertY = ArrayList<Float>(4096)
+        val vertZ = ArrayList<Float>(4096)
+        val neighbors = ArrayList<MutableSet<Int>>(4096)
+
+        fun getOrCreateCellVert(ix: Int, iy: Int, iz: Int): Int {
+            val id = vIdx(ix, iy, iz)
+            val existing = cellVertIdx[id]
+            if (existing >= 0) return existing
+            val uX = ix.toFloat() / max(1f, (nx - 2).toFloat())
+            val vBottom = iy.toFloat() / max(1f, (ny - 2).toFloat())
+            val px = space.minX + uX * space.spanX
+            val py = space.maxY - vBottom * space.spanY
+            val wx = space.worldX(px, py)
+            val wy = vBottom * worldH
+            val wz = ((iz.toFloat() / max(1f, (nz - 2).toFloat())) - 0.5f) * worldD
+            val newIdx = vertX.size
+            vertX.add(wx); vertY.add(wy); vertZ.add(wz)
+            neighbors.add(HashSet(6))
+            cellVertIdx[id] = newIdx
+            return newIdx
+        }
+
+        val quads = ArrayList<IntArray>(6144)
+        fun linkQuad(v0: Int, v1: Int, v2: Int, v3: Int) {
+            quads.add(intArrayOf(v0, v1, v2, v3))
+            neighbors[v0].add(v1); neighbors[v0].add(v3)
+            neighbors[v1].add(v0); neighbors[v1].add(v2)
+            neighbors[v2].add(v1); neighbors[v2].add(v3)
+            neighbors[v3].add(v2); neighbors[v3].add(v0)
+        }
+
+        for (iy in 0 until ny - 1) {
+            for (iz in 0 until nz - 1) {
+                for (ix in 0 until nx - 1) {
+                    val s000 = solid[vIdx(ix, iy, iz)]
+                    if (iy in 1 until ny - 1 && iz in 1 until nz - 1) {
+                        val s100 = solid[vIdx(ix + 1, iy, iz)]
+                        if (s000 != s100) {
+                            val a = getOrCreateCellVert(ix, iy - 1, iz - 1)
+                            val b = getOrCreateCellVert(ix, iy, iz - 1)
+                            val c = getOrCreateCellVert(ix, iy, iz)
+                            val d = getOrCreateCellVert(ix, iy - 1, iz)
+                            if (s000) linkQuad(a, b, c, d) else linkQuad(a, d, c, b)
+                        }
+                    }
+                    if (ix in 1 until nx - 1 && iz in 1 until nz - 1) {
+                        val s010 = solid[vIdx(ix, iy + 1, iz)]
+                        if (s000 != s010) {
+                            val a = getOrCreateCellVert(ix - 1, iy, iz - 1)
+                            val b = getOrCreateCellVert(ix, iy, iz - 1)
+                            val c = getOrCreateCellVert(ix, iy, iz)
+                            val d = getOrCreateCellVert(ix - 1, iy, iz)
+                            if (s000) linkQuad(a, d, c, b) else linkQuad(a, b, c, d)
+                        }
+                    }
+                    if (ix in 1 until nx - 1 && iy in 1 until ny - 1) {
+                        val s001 = solid[vIdx(ix, iy, iz + 1)]
+                        if (s000 != s001) {
+                            val a = getOrCreateCellVert(ix - 1, iy - 1, iz)
+                            val b = getOrCreateCellVert(ix, iy - 1, iz)
+                            val c = getOrCreateCellVert(ix, iy, iz)
+                            val d = getOrCreateCellVert(ix - 1, iy, iz)
+                            if (s000) linkQuad(a, b, c, d) else linkQuad(a, d, c, b)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (quads.isEmpty()) {
+            return buildVolumetricLoftedRigFallback(analysis, space, seg)
+        }
+
+        val vCount = vertX.size
+        val vx = vertX.toFloatArray()
+        val vy = vertY.toFloatArray()
+        val vz = vertZ.toFloatArray()
+        val tmpX = FloatArray(vCount)
+        val tmpY = FloatArray(vCount)
+        val tmpZ = FloatArray(vCount)
+
+        repeat(smoothPasses) { pass ->
+            val lambda = if (pass % 2 == 0) 0.45f else -0.22f
+            for (i in 0 until vCount) {
+                val nbs = neighbors[i]
+                if (nbs.isEmpty()) {
+                    tmpX[i] = vx[i]; tmpY[i] = vy[i]; tmpZ[i] = vz[i]
+                    continue
+                }
+                var sx = 0f; var sy = 0f; var sz = 0f
+                for (nb in nbs) {
+                    sx += vx[nb]; sy += vy[nb]; sz += vz[nb]
+                }
+                val inv = 1f / nbs.size
+                tmpX[i] = vx[i] + lambda * (sx * inv - vx[i])
+                tmpY[i] = vy[i] + lambda * (sy * inv - vy[i])
+                tmpZ[i] = vz[i] + lambda * (sz * inv - vz[i])
+            }
+            tmpX.copyInto(vx); tmpY.copyInto(vy); tmpZ.copyInto(vz)
+        }
+
+        var minY = Float.MAX_VALUE
+        for (i in 0 until vCount) if (vy[i] < minY) minY = vy[i]
+        if (minY.isFinite()) for (i in 0 until vCount) vy[i] -= minY
+
+        val nrmX = FloatArray(vCount)
+        val nrmY = FloatArray(vCount)
+        val nrmZ = FloatArray(vCount)
+        fun accumTriNormal(i0: Int, i1: Int, i2: Int) {
+            val ux = vx[i1] - vx[i0]; val uy = vy[i1] - vy[i0]; val uz = vz[i1] - vz[i0]
+            val vx2 = vx[i2] - vx[i0]; val vy2 = vy[i2] - vy[i0]; val vz2 = vz[i2] - vz[i0]
+            val cx = uy * vz2 - uz * vy2
+            val cy = uz * vx2 - ux * vz2
+            val cz = ux * vy2 - uy * vx2
+            nrmX[i0] += cx; nrmY[i0] += cy; nrmZ[i0] += cz
+            nrmX[i1] += cx; nrmY[i1] += cy; nrmZ[i1] += cz
+            nrmX[i2] += cx; nrmY[i2] += cy; nrmZ[i2] += cz
+        }
+        for (q in quads) {
+            accumTriNormal(q[0], q[1], q[2])
+            accumTriNormal(q[0], q[2], q[3])
+        }
+        for (i in 0 until vCount) {
+            val len = sqrt(nrmX[i] * nrmX[i] + nrmY[i] * nrmY[i] + nrmZ[i] * nrmZ[i]).coerceAtLeast(1e-6f)
+            nrmX[i] /= len; nrmY[i] /= len; nrmZ[i] /= len
+        }
+
+        fun resolvePixelCoord(wx: Float, wy: Float): Pair<Int, Int> {
+            val py = (space.maxY - wy / space.scale).toInt().coerceIn(space.minY, space.maxY)
+            val v = space.vNorm(py)
+            val widthMult = when {
+                v < 0.24f -> space.style.headScale * 0.96f
+                v < 0.54f -> space.style.shoulderScale * 0.96f
+                else -> space.style.limbThickness * 0.96f
+            }.coerceAtLeast(0.4f)
+            val px = (space.centerX + wx / (space.scale * widthMult)).toInt().coerceIn(space.minX, space.maxX)
+            if (mask[py * w + px]) return px to py
+            for (r in 1..4) {
+                for (dy in -r..r) {
+                    val yy = (py + dy).coerceIn(space.minY, space.maxY)
+                    for (dx in -r..r) {
+                        val xx = (px + dx).coerceIn(space.minX, space.maxX)
+                        if (mask[yy * w + xx]) return xx to yy
+                    }
+                }
+            }
+            return px to py
+        }
+
+        val vColors = IntArray(vCount)
+        for (i in 0 until vCount) {
+            val (px, py) = resolvePixelCoord(vx[i], vy[i])
+            val idx = py * w + px
+            val rawCol = if (mask[idx]) analysis.pixels[idx] else sampleRowMaskedColor(py, px, space.minX, space.maxX, analysis)
+            val part = seg.partGrid[idx]
+            vColors[i] = if (nrmZ[i] >= -0.06f) rawCol else backFaceColor(rawCol, part, analysis)
+        }
+
+        val builders = mutableMapOf<RigPartId, MeshBuilder>()
+        fun builderFor(id: RigPartId): MeshBuilder = builders.getOrPut(id) { MeshBuilder() }
+
+        for (q in quads) {
+            val part = if (unifiedBody) {
+                RigPartId.FULL_MESH_BODY
+            } else {
+                val qx = (vx[q[0]] + vx[q[1]] + vx[q[2]] + vx[q[3]]) * 0.25f
+                val qy = (vy[q[0]] + vy[q[1]] + vy[q[2]] + vy[q[3]]) * 0.25f
+                val (px, py) = resolvePixelCoord(qx, qy)
+                seg.partGrid[py * w + px]
+            }
+            val pivot = if (unifiedBody) floatArrayOf(0f, 0f, 0f) else (seg.pivots[part] ?: floatArrayOf(0f, 0f, 0f))
+            val mb = builderFor(part)
+            val ox = pivot[0]; val oy = pivot[1]; val oz = pivot[2]
+            if (flatShading) {
+                mb.addColoredTri(
+                    vx[q[0]] - ox, vy[q[0]] - oy, vz[q[0]] - oz,
+                    vx[q[1]] - ox, vy[q[1]] - oy, vz[q[1]] - oz,
+                    vx[q[2]] - ox, vy[q[2]] - oy, vz[q[2]] - oz,
+                    vColors[q[0]], vColors[q[1]], vColors[q[2]]
+                )
+                mb.addColoredTri(
+                    vx[q[0]] - ox, vy[q[0]] - oy, vz[q[0]] - oz,
+                    vx[q[2]] - ox, vy[q[2]] - oy, vz[q[2]] - oz,
+                    vx[q[3]] - ox, vy[q[3]] - oy, vz[q[3]] - oz,
+                    vColors[q[0]], vColors[q[2]], vColors[q[3]]
+                )
+            } else {
+                mb.addSmoothColoredTri(
+                    vx[q[0]] - ox, vy[q[0]] - oy, vz[q[0]] - oz, nrmX[q[0]], nrmY[q[0]], nrmZ[q[0]], vColors[q[0]],
+                    vx[q[1]] - ox, vy[q[1]] - oy, vz[q[1]] - oz, nrmX[q[1]], nrmY[q[1]], nrmZ[q[1]], vColors[q[1]],
+                    vx[q[2]] - ox, vy[q[2]] - oy, vz[q[2]] - oz, nrmX[q[2]], nrmY[q[2]], nrmZ[q[2]], vColors[q[2]]
+                )
+                mb.addSmoothColoredTri(
+                    vx[q[0]] - ox, vy[q[0]] - oy, vz[q[0]] - oz, nrmX[q[0]], nrmY[q[0]], nrmZ[q[0]], vColors[q[0]],
+                    vx[q[2]] - ox, vy[q[2]] - oy, vz[q[2]] - oz, nrmX[q[2]], nrmY[q[2]], nrmZ[q[2]], vColors[q[2]],
+                    vx[q[3]] - ox, vy[q[3]] - oy, vz[q[3]] - oz, nrmX[q[3]], nrmY[q[3]], nrmZ[q[3]], vColors[q[3]]
+                )
+            }
+        }
+
+        val built = builders.mapValues { it.value.build() }.filterValues { it.vertexCount > 0 }
+        return if (built.isEmpty()) buildVolumetricLoftedRigFallback(analysis, space, seg) else built
+    }
+
+    private fun buildVolumetricLoftedRigFallback(
+        analysis: AnalyzedImage,
+        space: PhotoSpace,
+        seg: PhotoSegmentation
     ): Map<RigPartId, MeshData> {
         val builders = mutableMapOf<RigPartId, MeshBuilder>()
         fun builderFor(id: RigPartId): MeshBuilder = builders.getOrPut(id) { MeshBuilder() }
@@ -654,9 +985,9 @@ object OnDevice3DGenerator {
                 analysis = analysis,
                 space = space,
                 seg = seg,
-                radialSegs = radialSegs,
-                rowStep = rowStep,
-                smoothShading = smoothShading,
+                radialSegs = 16,
+                rowStep = 2,
+                smoothShading = true,
                 mb = builderFor(part)
             )
         }
@@ -672,9 +1003,9 @@ object OnDevice3DGenerator {
                 analysis = analysis,
                 space = space,
                 seg = seg,
-                radialSegs = radialSegs,
-                sliceStep = rowStep,
-                smoothShading = smoothShading,
+                radialSegs = 12,
+                sliceStep = 2,
+                smoothShading = true,
                 mb = builderFor(part)
             )
         }
@@ -686,9 +1017,9 @@ object OnDevice3DGenerator {
                 analysis = analysis,
                 space = space,
                 seg = seg,
-                radialSegs = radialSegs,
-                sliceStep = rowStep,
-                smoothShading = smoothShading,
+                radialSegs = 12,
+                sliceStep = 2,
+                smoothShading = true,
                 mb = builderFor(part)
             )
         }
@@ -1254,13 +1585,10 @@ object OnDevice3DGenerator {
         space: PhotoSpace,
         seg: PhotoSegmentation
     ): Map<RigPartId, MeshData> {
-        val rigParts = buildVolumetricLoftedRig(
+        val rigParts = buildVolumetricLoftedRigFallback(
             analysis = analysis,
             space = space,
-            seg = seg,
-            radialSegs = 16,
-            rowStep = 2,
-            smoothShading = true
+            seg = seg
         )
         val mb = MeshBuilder()
         rigParts.forEach { (partId, mesh) ->

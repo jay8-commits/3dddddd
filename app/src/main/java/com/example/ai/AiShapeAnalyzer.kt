@@ -1,5 +1,6 @@
 package com.example.ai
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.util.Log
@@ -150,10 +151,17 @@ object AiShapeAnalyzer {
     suspend fun analyzeImages(
         angleBitmaps: Map<ViewAngleSlot, Bitmap>,
         preferSheetDetection: Boolean,
-        fallbackProfile: AiShapeProfile
+        fallbackProfile: AiShapeProfile,
+        context: Context? = null
     ): AiAnalysisOutcome {
         if (angleBitmaps.isEmpty()) {
             return AiAnalysisOutcome.Unavailable(fallbackProfile, "No image provided for AI analysis")
+        }
+        if (context != null && !ensureFirebaseInitialized(context)) {
+            return AiAnalysisOutcome.Unavailable(
+                fallbackProfile,
+                "AI Vision unavailable (Firebase not configured in this APK build — using local 3D geometry)"
+            )
         }
 
         val scaledCopies = ArrayList<Pair<ViewAngleSlot, Bitmap>>()

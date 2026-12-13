@@ -379,7 +379,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     val outcome = AiShapeAnalyzer.analyzeImages(
                         angleBitmaps = aiInput,
                         preferSheetDetection = (state.inputMode == InputMode.CHARACTER_SHEET),
-                        fallbackProfile = localFallback
+                        fallbackProfile = localFallback,
+                        context = getApplication()
                     )
                     when (outcome) {
                         is AiAnalysisOutcome.Success -> {

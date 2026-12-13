@@ -458,4 +458,84 @@ class ExampleUnitTest {
             assertTrue(p0.pelvisRotX.isFinite())
         }
     }
+
+    @Test
+    fun compact_boxy_mascot_keeps_unified_torso_and_bounded_depth() {
+        val w = 80
+        val h = 120
+        val pixels = IntArray(w * h) { 0xFFFFE135.toInt() }
+        val mask = BooleanArray(w * h)
+        val depth = FloatArray(w * h)
+
+        fun fillRect(x0: Int, x1: Int, y0: Int, y1: Int, color: Int, z: Float = 14f) {
+            for (y in y0..y1) {
+                for (x in x0..x1) {
+                    if (x in 0 until w && y in 0 until h) {
+                        mask[y * w + x] = true
+                        pixels[y * w + x] = color
+                        depth[y * w + x] = z
+                    }
+                }
+            }
+        }
+
+        // Boxy square sponge head+torso (no narrow neck!)
+        fillRect(20, 60, 10, 48, 0xFFFFE135.toInt(), 18f)
+        fillRect(20, 60, 49, 65, 0xFF8B4513.toInt(), 18f)
+        // Thin arms separated out to the sides
+        fillRect(8, 17, 40, 62, 0xFFFFE135.toInt(), 3f)
+        fillRect(63, 72, 40, 62, 0xFFFFE135.toInt(), 3f)
+        // Thin legs + shoes
+        fillRect(30, 34, 66, 100, 0xFFFFE135.toInt(), 2.5f)
+        fillRect(46, 50, 66, 100, 0xFFFFE135.toInt(), 2.5f)
+        fillRect(25, 36, 101, 109, 0xFF1A1A1A.toInt(), 4f)
+        fillRect(44, 55, 101, 109, 0xFF1A1A1A.toInt(), 4f)
+
+        val analysis = com.example.engine.AnalyzedImage(
+            width = w,
+            height = h,
+            pixels = pixels,
+            foregroundMask = mask,
+            depthMap = depth,
+            palette = CharacterPalette(0xFFFFE135.toInt(), 0, 0xFF8B4513.toInt(), 0xFF1A1A1A.toInt(), 0, 0, 0, 0, 0, 0),
+            fgBoundingBox = floatArrayOf(8f / w, 10f / h, 72f / w, 109f / h),
+            depthUnitIsPixelRadius = true
+        )
+
+        val mascot = com.example.engine.OnDevice3DGenerator.generate(
+            engineId = "autorig_humanoid",
+            engineName = "PhotoSculpt Rig 3D",
+            characterName = "BoxMascot",
+            analysis = analysis,
+            style = BodyStyle.HEROIC,
+            depthScale = 1.0f
+        )
+
+        assertTrue(mascot.isArticulatedRig)
+        val torso = mascot.parts[RigPartId.TORSO]
+        assertNotNull("Expected unified mascot TORSO mesh", torso)
+        assertTrue("Expected no separate HEAD slice on neckless mascot", !mascot.parts.containsKey(RigPartId.HEAD))
+        assertTrue("Expected no separate CHEST slice on neckless mascot", !mascot.parts.containsKey(RigPartId.CHEST))
+        assertTrue("Expected no separate PELVIS slice on neckless mascot", !mascot.parts.containsKey(RigPartId.PELVIS))
+        assertTrue("Expected articulated left arm", (mascot.parts[RigPartId.UPPER_ARM_L]?.vertexCount ?: 0) > 0)
+        assertTrue("Expected articulated legs", (mascot.parts[RigPartId.THIGH_L]?.vertexCount ?: 0) > 0)
+
+        var minZ = Float.MAX_VALUE
+        var maxZ = -Float.MAX_VALUE
+        var frontNormSum = 0f
+        var frontVerts = 0
+        for (i in 0 until torso!!.vertexCount) {
+            val z = torso.positions[i * 3 + 2]
+            if (z < minZ) minZ = z
+            if (z > maxZ) maxZ = z
+            if (z > 0.02f) {
+                frontNormSum += torso.normals[i * 3 + 2]
+                frontVerts++
+            }
+        }
+        val zThickness = maxZ - minZ
+        assertTrue("Mascot Z thickness must stay bounded ($zThickness)", zThickness in 0.12f..0.62f)
+        assertTrue("Front vertices must face outward +Z", frontVerts > 0 && frontNormSum / frontVerts > 0.25f)
+        assertTrue(MeshParsers.exportCharacterToGlb(mascot).size > 500)
+    }
 }
